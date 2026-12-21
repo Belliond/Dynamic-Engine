@@ -120,6 +120,9 @@ struct Engine {
     dirty: bool,
     last_heartbeat: Instant,
     last_error: Option<String>,
+    /// When the fullscreen check runs again, and what it found last time.
+    fullscreen_check: Instant,
+    fullscreen: bool,
 }
 
 impl Engine {
@@ -136,6 +139,8 @@ impl Engine {
             dirty: true,
             last_heartbeat: Instant::now() - Duration::from_secs(10),
             last_error: None,
+            fullscreen_check: Instant::now(),
+            fullscreen: false,
         }
     }
 
@@ -279,6 +284,9 @@ impl Engine {
     fn tick(&mut self) {
         self.heartbeat();
         self.ensure_window();
+        if self.suspended() {
+            return;
+        }
         if self.paused {
             return;
         }
@@ -318,6 +326,21 @@ impl Engine {
             }
             self.dirty = false;
         }
+    }
+
+    /// True while a game covers the screen. Re-checked a second at a time: every
+    /// presentation there costs GPU time and shows up in the driver's overlay.
+    fn suspended(&mut self) -> bool {
+        let now = Instant::now();
+        if now >= self.fullscreen_check {
+            self.fullscreen_check = now + Duration::from_secs(1);
+            let fullscreen = desktop::fullscreen_app_in_front();
+            if fullscreen != self.fullscreen {
+                self.fullscreen = fullscreen;
+                self.dirty = true;
+            }
+        }
+        self.fullscreen
     }
 
     fn handle(&mut self, cmd: EngineCommand) -> bool {
@@ -389,7 +412,9 @@ fn engine_main(rx: Receiver<EngineCommand>, settings: Settings, status: Arc<Mute
         engine.tick();
 
         // Sleep less when animating, more when idle/paused to keep wakeups low.
-        let animating = !engine.paused && engine.source.as_ref().is_some_and(|s| !s.is_static());
+        let animating = !engine.paused
+            && !engine.fullscreen
+            && engine.source.as_ref().is_some_and(|s| !s.is_static());
         let sleep_ms = if animating { 4 } else { 16 };
         std::thread::sleep(Duration::from_millis(sleep_ms));
     }

@@ -11,6 +11,7 @@
 use anyhow::{anyhow, Result};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,5 +137,67 @@ pub fn virtual_screen() -> (i32, i32, i32, i32) {
             GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
             GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
         )
+    }
+}
+
+/// A fullscreen application in front of the desktop, such as a game. The wallpaper then
+/// stops decoding and presenting: it is invisible anyway, and its presents would still
+/// be counted by the GPU driver's overlay as the desktop's frame rate.
+pub fn fullscreen_app_in_front() -> bool {
+    unsafe {
+        let front = GetForegroundWindow();
+        if front.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(front, Some(&mut pid));
+        if pid == std::process::id() {
+            return false;
+        }
+        let mut class = [0u16; 64];
+        let len = GetClassNameW(front, &mut class).max(0) as usize;
+        // The shell's own windows cover the screen without any application being fullscreen.
+        if matches!(
+            String::from_utf16_lossy(&class[..len]).as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd"
+        ) {
+            return false;
+        }
+        let monitor = MonitorFromWindow(front, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return false;
+        }
+        let mut window = RECT::default();
+        if GetWindowRect(front, &mut window).is_err() {
+            return false;
+        }
+        covers(window, info.rcMonitor)
+    }
+}
+
+/// The window reaches every edge of its monitor.
+fn covers(window: RECT, monitor: RECT) -> bool {
+    window.left <= monitor.left
+        && window.top <= monitor.top
+        && window.right >= monitor.right
+        && window.bottom >= monitor.bottom
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_window_that_reaches_every_edge_is_fullscreen() {
+        let monitor = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        assert!(covers(monitor, monitor));
+        // maximized, taskbar still visible
+        assert!(!covers(RECT { bottom: 1040, ..monitor }, monitor));
+        // edge to edge but with an invisible border hanging outside
+        assert!(covers(RECT { left: -8, top: -8, right: 1928, bottom: 1088 }, monitor));
     }
 }

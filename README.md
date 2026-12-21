@@ -41,6 +41,9 @@ The executable is at `target\release\dynamic-engine.exe`.
 
 - Run `dynamic-engine.exe` to open the library window and add wallpapers.
 - Closing the library window hides it to the system tray; right-click the tray icon to quit.
+- The wallpaper pauses itself while a fullscreen application such as a game is in front,
+  and resumes when it is gone: nothing is drawn that the game covers, and the GPU
+  driver's overlay reports the game's frame rate and not the wallpaper's.
 - Drag files onto the Dynamic Island at the top-center of the primary display to hold them temporarily.
   - Hover the island to expand it.
   - Click a row to reveal the file in Explorer; drag a row out to drop it into another app.
