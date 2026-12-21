@@ -3,6 +3,7 @@
 mod app;
 mod config;
 mod island;
+mod nvidia;
 mod tray;
 mod ui;
 mod wallpaper;
@@ -22,6 +23,9 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
 fn main() {
+    if nvidia::run_helper() {
+        return;
+    }
     if let Err(e) = run() {
         let text = format!("Dynamic Engine failed to start:\n{e:#}");
         let msg_w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();

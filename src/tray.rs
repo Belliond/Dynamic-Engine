@@ -20,6 +20,7 @@ const ID_SHOW: u32 = 1;
 const ID_PAUSE: u32 = 2;
 const ID_ISLAND: u32 = 3;
 const ID_QUIT: u32 = 4;
+const ID_OVERLAY: u32 = 5;
 
 struct TrayCtx {
     core: Arc<AppCore>,
@@ -76,6 +77,13 @@ unsafe fn show_menu(hwnd: HWND, ctx: &TrayCtx) {
         if island { "Hide Dynamic Island" } else { "Show Dynamic Island" },
     );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    append_item(
+        menu,
+        MF_STRING,
+        ID_OVERLAY,
+        "Hide my FPS from the NVIDIA overlay",
+    );
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     append_item(menu, MF_STRING, ID_QUIT, "Quit Dynamic Engine");
 
     let mut pt = POINT::default();
@@ -100,6 +108,7 @@ unsafe fn show_menu(hwnd: HWND, ctx: &TrayCtx) {
         }
         ID_PAUSE => ctx.core.set_paused(!paused),
         ID_ISLAND => ctx.core.set_island_enabled(!island),
+        ID_OVERLAY => crate::nvidia::opt_out(),
         ID_QUIT => {
             let _ = ctx.app_tx.send(AppEvent::Quit);
         }

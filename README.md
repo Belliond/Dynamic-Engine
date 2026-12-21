@@ -10,6 +10,19 @@ A free, open-source, low-RAM live wallpaper engine for Windows, written in Rust.
 - Fit modes: Fill, Fit, Stretch, Center
 - Tray icon, optional start with Windows, single small process (no WebView2/Electron/FFmpeg)
 
+## The NVIDIA overlay's FPS counter
+
+A wallpaper behind the desktop icons has to present frames to be visible; GDI and
+DirectComposition both draw nothing inside the desktop host window, so a DXGI
+swapchain is the only path. NVIDIA's overlay counts every one of those presents and
+reports the wallpaper's frame rate instead of `FPS N/A` on the desktop — the same
+reason Wallpaper Engine users see the counter over their desktop.
+
+The tray menu has **Hide my FPS from the NVIDIA overlay**: it sets the driver's
+per-application flag `0x809D5F60` on a `Dynamic Engine` profile, which is the same
+switch NVIDIA Profile Inspector exposes. Writing a driver profile needs administrator
+rights, so that one click asks for it and nothing else in the app ever does.
+
 ## Requirements
 
 - Windows 10/11 (64-bit), a DirectX 11 capable GPU
