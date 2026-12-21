@@ -1,0 +1,120 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod config;
+mod island;
+mod tray;
+mod ui;
+mod wallpaper;
+
+slint::include_modules!();
+
+use app::{AppCore, AppEvent};
+use config::Settings;
+use slint::{ComponentHandle, Timer, TimerMode};
+use std::sync::mpsc;
+use std::time::Duration;
+use wallpaper::EngineCommand;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+fn main() {
+    if let Err(e) = run() {
+        let text = format!("Dynamic Engine failed to start:\n{e:#}");
+        let msg_w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            MessageBoxW(
+                None,
+                PCWSTR(msg_w.as_ptr()),
+                w!("Dynamic Engine"),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+}
+
+fn run() -> anyhow::Result<()> {
+    let _mutex = unsafe { CreateMutexW(None, false, w!("Global\\DynamicEngine")) };
+    if let Ok(_handle) = &_mutex {
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            return Ok(());
+        }
+    }
+
+    let ole_ok = unsafe { OleInitialize(None).is_ok() };
+    // Own the DPI mode before any window/metric call: the engine thread measures the
+    // screen before Slint's event loop starts, and an unaware process gets 1536x864
+    // instead of 1920x1080 on a 125% display.
+    let _ = unsafe {
+        windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        )
+    };
+    let minimized = std::env::args().any(|a| a == "--minimized");
+    let settings = Settings::load();
+    let engine = wallpaper::start(&settings);
+    let core = AppCore::new(settings, engine);
+    let (app_tx, app_rx) = mpsc::channel::<AppEvent>();
+
+    let library = ui::create_library(core.clone())?;
+    let island = island::Island::new(core.clone(), app_tx.clone())?;
+    let tray = tray::spawn(core.clone(), app_tx);
+    if !minimized {
+        ui::show_library(&library);
+    }
+
+    let timer = Timer::default();
+    let lib_weak = library.as_weak();
+    let timer_core = core.clone();
+    let mut lib_focused = false;
+    timer.start(
+        TimerMode::Repeated,
+        Duration::from_millis(100),
+        move || {
+            loop {
+                match app_rx.try_recv() {
+                    Ok(AppEvent::ShowLibrary) => {
+                        if let Some(w) = lib_weak.upgrade() {
+                            ui::show_library(&w);
+                        }
+                    }
+                    Ok(AppEvent::Quit) => {
+                        let _ = slint::quit_event_loop();
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+            if let Some(w) = lib_weak.upgrade() {
+                // The HWND only exists after the event loop has spun once, so the
+                // initial foreground request made before the loop is retried here.
+                if !lib_focused && w.window().is_visible() && ui::hwnd_of(&w.window()).is_some() {
+                    ui::center_library(&w);
+                    ui::focus_library(&w);
+                    lib_focused = true;
+                }
+                ui::refresh_library(&w, &timer_core);
+            }
+        },
+    );
+
+    slint::run_event_loop()?;
+
+    drop(timer);
+    let _ = core.engine.tx.send(EngineCommand::Shutdown);
+    tray.stop();
+    drop(island);
+    if let Some(join) = core.engine.join.lock().unwrap().take() {
+        let _ = join.join();
+    }
+    drop(library);
+    if ole_ok {
+        unsafe {
+            OleUninitialize();
+        }
+    }
+    Ok(())
+}

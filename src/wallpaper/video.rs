@@ -1,0 +1,315 @@
+//! Video decoding through Windows Media Foundation's Source Reader.
+//! Hardware transforms are enabled; frames come out as NV12 (preferred) or RGB32 fallback.
+//! Only the current frame lives in memory.
+
+use anyhow::{anyhow, Result};
+use std::time::{Duration, Instant};
+use windows::core::{GUID, Interface, PCWSTR};
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+
+use super::source::Frame;
+
+const STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+
+/// Schedules the next frame: never earlier than one interval after the previous frame,
+/// and snaps to `now` when we fell more than 250 ms behind (covered window, stall).
+fn schedule(base: Instant, last_due: Option<Instant>, interval: Duration, now: Instant) -> Instant {
+    let mut due = base;
+    if let Some(prev) = last_due {
+        due = due.max(prev + interval);
+    }
+    if now.saturating_duration_since(due) > Duration::from_millis(250) {
+        due = now;
+    }
+    due
+}
+
+pub struct VideoSource {
+    reader: IMFSourceReader,
+    width: u32,
+    height: u32,
+    rgb: bool,
+    bottom_up: bool,
+    first_ts: Option<i64>,
+    epoch: Instant,
+    interval: Duration,
+    last_due: Option<Instant>,
+    pending: Option<(Frame, Instant)>,
+}
+
+unsafe fn set_output(reader: &IMFSourceReader, subtype: &GUID) -> Result<()> {
+    let mt = MFCreateMediaType()?;
+    mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+    mt.SetGUID(&MF_MT_SUBTYPE, subtype)?;
+    reader.SetCurrentMediaType(STREAM, None, &mt)?;
+    Ok(())
+}
+
+impl VideoSource {
+    pub fn open(path: &str) -> Result<Self> {
+        unsafe {
+            MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| anyhow!("MFStartup failed: {e}"))?;
+            let mut attrs_opt: Option<IMFAttributes> = None;
+            MFCreateAttributes(&mut attrs_opt, 2)?;
+            let attrs = attrs_opt.ok_or_else(|| anyhow!("MFCreateAttributes returned null"))?;
+            attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+            attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
+
+            let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+            let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attrs)
+                .map_err(|e| anyhow!("cannot open video (codec missing or unsupported file): {e}"))?;
+
+            let rgb = match set_output(&reader, &MFVideoFormat_NV12) {
+                Ok(()) => false,
+                Err(_) => {
+                    set_output(&reader, &MFVideoFormat_RGB32)
+                        .map_err(|e| anyhow!("video has no NV12/RGB32 output: {e}"))?;
+                    true
+                }
+            };
+
+            let mt = reader.GetCurrentMediaType(STREAM)?;
+            let size = mt.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
+            let width = (size >> 32) as u32;
+            let height = (size & 0xFFFF_FFFF) as u32;
+            if width == 0 || height == 0 || width > 16384 || height > 16384 {
+                return Err(anyhow!("unsupported video frame size {width}x{height}"));
+            }
+            let stride = mt.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(0) as i32;
+            let bottom_up = rgb && stride < 0;
+            let rate = mt.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(0);
+            let (num, den) = ((rate >> 32) as u32, (rate & 0xFFFF_FFFF) as u32);
+            let interval = if num > 0 && den > 0 {
+                Duration::from_secs_f64(den as f64 / num as f64)
+            } else {
+                Duration::from_secs_f64(1.0 / 30.0)
+            };
+
+            Ok(Self {
+                reader,
+                width,
+                height,
+                rgb,
+                bottom_up,
+                first_ts: None,
+                epoch: Instant::now(),
+                interval,
+                last_due: None,
+                pending: None,
+            })
+        }
+    }
+
+    unsafe fn extract_nv12(&self, buf: &IMFMediaBuffer) -> Result<Frame> {
+        let w = self.width;
+        let h = self.height;
+        let uw = w.div_ceil(2);
+        let uh = h.div_ceil(2);
+        let mut y = vec![0u8; (w * h) as usize];
+        let uv_row = (uw * 2) as usize;
+        let mut uv = vec![0u8; uv_row * uh as usize];
+
+        let mut done_2d = false;
+        if let Ok(b2d) = buf.cast::<IMF2DBuffer>() {
+            let mut scan0: *mut u8 = std::ptr::null_mut();
+            let mut pitch = 0i32;
+            if b2d.Lock2D(&mut scan0, &mut pitch).is_ok() {
+                let stride = pitch as usize;
+                if pitch > 0 && stride >= w as usize && !scan0.is_null() {
+                    for row in 0..h as usize {
+                        std::ptr::copy_nonoverlapping(
+                            scan0.add(row * stride),
+                            y.as_mut_ptr().add(row * w as usize),
+                            w as usize,
+                        );
+                    }
+                    let uv_base = scan0.add(stride * h as usize);
+                    for row in 0..uh as usize {
+                        std::ptr::copy_nonoverlapping(
+                            uv_base.add(row * stride),
+                            uv.as_mut_ptr().add(row * uv_row),
+                            uv_row.min(stride),
+                        );
+                    }
+                    done_2d = true;
+                }
+                let _ = b2d.Unlock2D();
+            }
+        }
+        if !done_2d {
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            let mut len = 0u32;
+            buf.Lock(&mut ptr, None, Some(&mut len))?;
+            let total = len as usize;
+            let y_size = (w * h) as usize;
+            if total < y_size + uv.len() || ptr.is_null() {
+                let _ = buf.Unlock();
+                return Err(anyhow!("NV12 buffer too small ({total} bytes)"));
+            }
+            std::ptr::copy_nonoverlapping(ptr, y.as_mut_ptr(), y_size);
+            std::ptr::copy_nonoverlapping(ptr.add(y_size), uv.as_mut_ptr(), uv.len());
+            let _ = buf.Unlock();
+        }
+        Ok(Frame::Nv12 {
+            y,
+            uv,
+            width: w,
+            height: h,
+            y_stride: w,
+            uv_stride: uv_row as u32,
+        })
+    }
+
+    unsafe fn extract_rgb(&self, buf: &IMFMediaBuffer) -> Result<Frame> {
+        let w = self.width;
+        let h = self.height;
+        let row_bytes = (w * 4) as usize;
+        let mut data = vec![0u8; row_bytes * h as usize];
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut len = 0u32;
+        buf.Lock(&mut ptr, None, Some(&mut len))?;
+        let total = len as usize;
+        if total < row_bytes * h as usize || ptr.is_null() {
+            let _ = buf.Unlock();
+            return Err(anyhow!("RGB buffer too small ({total} bytes)"));
+        }
+        let src = std::slice::from_raw_parts(ptr, total);
+        for row in 0..h as usize {
+            let src_row = if self.bottom_up { h as usize - 1 - row } else { row };
+            let s = &src[src_row * row_bytes..(src_row + 1) * row_bytes];
+            let d = &mut data[row * row_bytes..(row + 1) * row_bytes];
+            for (sp, dp) in s.chunks_exact(4).zip(d.chunks_exact_mut(4)) {
+                dp[0] = sp[2];
+                dp[1] = sp[1];
+                dp[2] = sp[0];
+                dp[3] = 255;
+            }
+        }
+        let _ = buf.Unlock();
+        Ok(Frame::Rgba {
+            data,
+            width: w,
+            height: h,
+        })
+    }
+
+    fn read_frame(&mut self) -> Result<Option<(Frame, i64)>> {
+        unsafe {
+            // Bounded: a stalled reader must not spin the engine thread.
+            for _ in 0..16 {
+                let mut flags = 0u32;
+                let mut ts = 0i64;
+                let mut sample: Option<IMFSample> = None;
+                self.reader
+                    .ReadSample(STREAM, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))?;
+
+                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                    // loop the video: position 0, with GUID_NULL meaning 100ns units
+                    let mut pos: PROPVARIANT = std::mem::zeroed();
+                    {
+                        let v: &mut windows::Win32::System::Com::StructuredStorage::PROPVARIANT_0_0 =
+                            &mut *pos.Anonymous.Anonymous;
+                        v.vt = windows::Win32::System::Variant::VT_I8;
+                        v.Anonymous.hVal = 0;
+                    }
+                    let _ = self.reader.SetCurrentPosition(&GUID::from_u128(0), &pos);
+                    self.first_ts = None;
+                    self.epoch = Instant::now();
+                    self.last_due = None;
+                    self.pending = None;
+                    return Ok(None);
+                }
+                if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+                    if let Ok(mt) = self.reader.GetCurrentMediaType(STREAM) {
+                        if let Ok(size) = mt.GetUINT64(&MF_MT_FRAME_SIZE) {
+                            let w = (size >> 32) as u32;
+                            let h = (size & 0xFFFF_FFFF) as u32;
+                            if w > 0 && h > 0 {
+                                self.width = w;
+                                self.height = h;
+                            }
+                        }
+                    }
+                }
+                let Some(sample) = sample else { continue };
+                let buf = sample.ConvertToContiguousBuffer()?;
+                let frame = if self.rgb {
+                    self.extract_rgb(&buf)?
+                } else {
+                    self.extract_nv12(&buf)?
+                };
+                return Ok(Some((frame, ts)));
+            }
+            Ok(None)
+        }
+    }
+
+    pub fn update(&mut self) -> Option<Frame> {
+        if let Some((frame, due)) = self.pending.take() {
+            if Instant::now() >= due {
+                self.last_due = Some(due);
+                return Some(frame);
+            }
+            self.pending = Some((frame, due));
+            return None;
+        }
+        match self.read_frame() {
+            Ok(Some((frame, ts))) => {
+                let now = Instant::now();
+                let delta = match self.first_ts {
+                    None => {
+                        self.first_ts = Some(ts);
+                        self.epoch = now;
+                        0
+                    }
+                    Some(first) => (ts - first).max(0) as u64,
+                };
+                let mut due = self.epoch + Duration::from_nanos(delta.saturating_mul(100));
+                // Timestamps that do not advance (or bogus ones) would play the clip at
+                // full decode speed, so keep at least one frame interval between frames.
+                due = schedule(due, self.last_due, self.interval, now);
+                if due <= now {
+                    self.last_due = Some(now);
+                    Some(frame)
+                } else {
+                    let due = due.min(now + Duration::from_millis(500));
+                    self.pending = Some((frame, due));
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Drop for VideoSource {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = MFShutdown();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pacing_never_runs_faster_than_the_interval() {
+        let t0 = Instant::now();
+        let now = t0 + Duration::from_millis(10);
+        // zero timestamp delta must still wait one frame interval
+        let due = schedule(t0, Some(t0), Duration::from_millis(33), now);
+        assert_eq!(due, t0 + Duration::from_millis(33));
+    }
+
+    #[test]
+    fn pacing_drops_a_deep_backlog() {
+        let t0 = Instant::now();
+        let now = t0 + Duration::from_secs(2);
+        // 2s behind: play from now instead of decoding the backlog at full speed
+        let due = schedule(t0, None, Duration::from_millis(33), now);
+        assert_eq!(due, now);
+    }
+}

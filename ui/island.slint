@@ -1,0 +1,150 @@
+// Dynamic Island / file shelf. Layout geometry is mirrored in src/island.rs
+// (PAD, HEADER_H, ROW_H, MORE_H, FOOTER_H, COMPACT_W/H, EXPAND_W) for native hit-testing.
+export component IslandWindow inherits Window {
+    in-out property <length> win-width: 264px;
+    in-out property <length> win-height: 40px;
+    in-out property <bool> expanded: false;
+    in-out property <bool> drag-over: false;
+    in-out property <int> count: 0;
+    in-out property <int> hidden-count: 0;
+    in-out property <[string]> names;
+
+    width: win-width;
+    height: win-height;
+    background: transparent;
+    no-frame: true;
+    always-on-top: true;
+    default-font-family: "Segoe UI";
+
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: root.expanded ? 16px : 20px;
+        background: root.drag-over ? #1e3a8af2 : #0b0e14f2;
+        border-width: 1px;
+        border-color: root.drag-over ? #60a5fa : #2b3242;
+        clip: true;
+
+        if !root.expanded : Rectangle {
+            width: parent.width;
+            height: parent.height;
+            Rectangle {
+                x: (parent.width - 17px - pill-text.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: root.count == 0 ? #4b5563 : #22c55e;
+            }
+            pill-text := Text {
+                x: (parent.width - 17px - self.width) / 2 + 17px;
+                y: (parent.height - self.height) / 2;
+                text: root.count == 0 ? "Dynamic Shelf" : (root.count == 1 ? "1 file held" : "\{root.count} files held");
+                color: #e5e7eb;
+                font-size: 13px;
+                font-weight: 600;
+            }
+        }
+
+        if root.expanded : VerticalLayout {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            padding: 6px;
+            spacing: 0;
+
+            // Header: 38px
+            Rectangle {
+                height: 38px;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 8px;
+                    Text {
+                        text: root.drag-over ? "Drop to hold files" : "Dynamic Shelf";
+                        color: white;
+                        font-size: 14px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1.0;
+                    }
+                    Text {
+                        text: root.count == 1 ? "1 file" : "\{root.count} files";
+                        color: #94a3b8;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            if root.names.length == 0 : Rectangle {
+                height: 36px;
+                Text {
+                    text: "Drop files here — originals stay in place";
+                    color: #94a3b8;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            // Rows: 36px each
+            for name in root.names : Rectangle {
+                height: 36px;
+                border-radius: 8px;
+                background: #121722;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 6px;
+                    spacing: 8px;
+                    Rectangle {
+                        width: 20px;
+                        height: 24px;
+                        border-radius: 4px;
+                        background: #1e293b;
+                        border-width: 1px;
+                        border-color: #334155;
+                        Rectangle { x: 4px; y: 6px; width: 10px; height: 2px; border-radius: 1px; background: #60a5fa; }
+                        Rectangle { x: 4px; y: 10px; width: 10px; height: 2px; border-radius: 1px; background: #475569; }
+                        Rectangle { x: 4px; y: 14px; width: 7px; height: 2px; border-radius: 1px; background: #475569; }
+                    }
+                    Text {
+                        text: name;
+                        color: #e5e7eb;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1.0;
+                    }
+                    Rectangle {
+                        width: 26px;
+                        height: 26px;
+                        border-radius: 6px;
+                        background: #1c2330;
+                        Text { text: "×"; color: #94a3b8; font-size: 16px; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                }
+            }
+
+            if root.hidden-count > 0 : Text {
+                height: 22px;
+                text: "+ \{root.hidden-count} more held";
+                color: #94a3b8;
+                font-size: 11px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            // Footer: 36px
+            Rectangle {
+                height: 36px;
+                border-radius: 8px;
+                background: #161c27;
+                border-width: 1px;
+                border-color: #232c3c;
+                Text { text: "Clear all"; color: #f87171; font-size: 13px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+            }
+        }
+    }
+}

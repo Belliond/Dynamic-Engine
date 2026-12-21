@@ -1,0 +1,213 @@
+//! System tray icon + popup menu on its own Win32 message-loop thread.
+
+use crate::app::{AppCore, AppEvent};
+use std::ffi::c_void;
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
+use std::time::Duration;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const WM_TRAY: u32 = WM_APP + 1;
+const TRAY_UID: u32 = 1;
+
+const ID_SHOW: u32 = 1;
+const ID_PAUSE: u32 = 2;
+const ID_ISLAND: u32 = 3;
+const ID_QUIT: u32 = 4;
+
+struct TrayCtx {
+    core: Arc<AppCore>,
+    app_tx: Sender<AppEvent>,
+}
+
+pub struct TrayHandle {
+    hwnd: isize,
+}
+
+impl TrayHandle {
+    pub fn stop(&self) {
+        if self.hwnd != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(self.hwnd as *mut c_void)),
+                    WM_CLOSE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+unsafe fn append_item(menu: HMENU, flags: MENU_ITEM_FLAGS, id: u32, text: &str) {
+    let w = wide(text);
+    let _ = AppendMenuW(menu, flags, id as usize, PCWSTR(w.as_ptr()));
+}
+
+unsafe fn show_menu(hwnd: HWND, ctx: &TrayCtx) {
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+    let (paused, island) = {
+        let s = ctx.core.settings.lock().unwrap();
+        (s.paused, s.island_enabled)
+    };
+    append_item(menu, MF_STRING, ID_SHOW, "Open Dynamic Engine");
+    append_item(
+        menu,
+        MF_STRING,
+        ID_PAUSE,
+        if paused { "Resume wallpaper" } else { "Pause wallpaper" },
+    );
+    append_item(
+        menu,
+        MF_STRING,
+        ID_ISLAND,
+        if island { "Hide Dynamic Island" } else { "Show Dynamic Island" },
+    );
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    append_item(menu, MF_STRING, ID_QUIT, "Quit Dynamic Engine");
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+        pt.x,
+        pt.y,
+        None,
+        hwnd,
+        None,
+    )
+    .0 as u32;
+    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+    let _ = DestroyMenu(menu);
+
+    match cmd {
+        ID_SHOW => {
+            let _ = ctx.app_tx.send(AppEvent::ShowLibrary);
+        }
+        ID_PAUSE => ctx.core.set_paused(!paused),
+        ID_ISLAND => ctx.core.set_island_enabled(!island),
+        ID_QUIT => {
+            let _ = ctx.app_tx.send(AppEvent::Quit);
+        }
+        _ => {}
+    }
+}
+
+unsafe fn delete_icon(hwnd: HWND) {
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_UID,
+        ..Default::default()
+    };
+    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+}
+
+unsafe extern "system" fn tray_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_TRAY {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayCtx;
+        if !ptr.is_null() {
+            let ctx = &*ptr;
+            let mouse = (lparam.0 as u32) & 0xFFFF;
+            match mouse {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                    let _ = ctx.app_tx.send(AppEvent::ShowLibrary);
+                }
+                WM_RBUTTONUP => show_menu(hwnd, ctx),
+                _ => {}
+            }
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_CLOSE {
+        delete_icon(hwnd);
+        PostQuitMessage(0);
+        return LRESULT(0);
+    }
+    let _ = wparam;
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+pub fn spawn(core: Arc<AppCore>, app_tx: Sender<AppEvent>) -> TrayHandle {
+    let (hwnd_tx, hwnd_rx) = std::sync::mpsc::channel::<isize>();
+    let _ = std::thread::Builder::new()
+        .name("tray".into())
+        .spawn(move || unsafe {
+            let ctx = Box::into_raw(Box::new(TrayCtx { core, app_tx }));
+            let hinstance = GetModuleHandleW(None).map(|h| h.into()).unwrap_or_default();
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(tray_wndproc),
+                hInstance: hinstance,
+                lpszClassName: w!("DynamicEngineTray"),
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+            let hwnd = match CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("DynamicEngineTray"),
+                w!("Dynamic Engine Tray"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(hinstance),
+                None,
+            ) {
+                Ok(h) => h,
+                Err(_) => {
+                    drop(Box::from_raw(ctx));
+                    let _ = hwnd_tx.send(0);
+                    return;
+                }
+            };
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx as isize);
+
+            let icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: TRAY_UID,
+                uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+                uCallbackMessage: WM_TRAY,
+                hIcon: icon,
+                ..Default::default()
+            };
+            let tip: Vec<u16> = "Dynamic Engine".encode_utf16().collect();
+            nid.szTip[..tip.len()].copy_from_slice(&tip);
+            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+
+            let _ = hwnd_tx.send(hwnd.0 as isize);
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            drop(Box::from_raw(ctx));
+        });
+
+    let hwnd = hwnd_rx.recv_timeout(Duration::from_secs(2)).unwrap_or(0);
+    TrayHandle { hwnd }
+}
