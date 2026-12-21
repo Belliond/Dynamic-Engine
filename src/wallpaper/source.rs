@@ -20,6 +20,15 @@ pub enum Frame {
         y_stride: u32,
         uv_stride: u32,
     },
+    /// Hardware-decoded NV12 frame still on the GPU, with its visible crop in the texture.
+    Gpu {
+        texture: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        slice: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    },
 }
 
 pub enum Source {
@@ -32,7 +41,7 @@ const VIDEO_EXTS: &[&str] = &["mp4", "m4v", "mov", "wmv", "avi", "mkv", "webm", 
 const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "jfif", "webp", "bmp", "tif", "tiff"];
 
 impl Source {
-    pub fn open(path: &str) -> Result<Self> {
+    pub fn open(path: &str, device: &windows::Win32::Graphics::Direct3D11::ID3D11Device) -> Result<Self> {
         if !Path::new(path).exists() {
             return Err(anyhow!("file not found: {path}"));
         }
@@ -45,14 +54,14 @@ impl Source {
             return Ok(Source::Gif(GifSource::open(path)?));
         }
         if VIDEO_EXTS.contains(&ext.as_str()) {
-            return Ok(Source::Video(VideoSource::open(path)?));
+            return Ok(Source::Video(VideoSource::open(path, device)?));
         }
         if IMAGE_EXTS.contains(&ext.as_str()) {
             return Ok(Source::Image(ImageSource::open(path)?));
         }
         match ImageSource::open(path) {
             Ok(i) => Ok(Source::Image(i)),
-            Err(_) => Ok(Source::Video(VideoSource::open(path)?)),
+            Err(_) => Ok(Source::Video(VideoSource::open(path, device)?)),
         }
     }
 

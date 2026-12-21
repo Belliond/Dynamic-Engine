@@ -255,7 +255,12 @@ impl Engine {
         if let Some(r) = &mut self.renderer {
             r.clear();
         }
-        match Source::open(&path) {
+        let Some(device) = self.renderer.as_ref().map(|r| r.device().clone()) else {
+            self.last_error = Some("renderer unavailable".into());
+            self.refresh_status();
+            return;
+        };
+        match Source::open(&path, &device) {
             Ok(src) => {
                 self.source = Some(src);
                 self.last_error = None;
@@ -311,6 +316,14 @@ impl Engine {
                         height: *height,
                         y_stride: *y_stride,
                         uv_stride: *uv_stride,
+                    }),
+                    Frame::Gpu { texture, slice, x, y, width, height } => renderer.upload(&FrameData::Gpu {
+                        texture,
+                        slice: *slice,
+                        x: *x,
+                        y: *y,
+                        width: *width,
+                        height: *height,
                     }),
                 };
                 if let Err(e) = result {

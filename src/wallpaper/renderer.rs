@@ -27,6 +27,14 @@ pub enum FrameData<'a> {
         y_stride: u32,
         uv_stride: u32,
     },
+    Gpu {
+        texture: &'a ID3D11Texture2D,
+        slice: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    },
 }
 
 /// One blit: destination rectangle and the source region it samples.
@@ -87,6 +95,7 @@ pub fn layout(fit: Fit, client: (i32, i32), video: (i32, i32)) -> Blit {
 struct Stage {
     frame: (u32, u32),
     rgb: bool,
+    gpu: bool,
     input: ID3D11Texture2D,
     input_view: ID3D11VideoProcessorInputView,
     processor: ID3D11VideoProcessor,
@@ -124,6 +133,9 @@ impl Renderer {
             )?;
             let device = device.ok_or_else(|| anyhow!("no D3D11 device"))?;
             let ctx = ctx.ok_or_else(|| anyhow!("no D3D11 context"))?;
+            if let Ok(mt) = device.cast::<windows::Win32::Graphics::Direct3D10::ID3D10Multithread>() {
+                let _ = mt.SetMultithreadProtected(true);
+            }
             let video: ID3D11VideoDevice = device.cast()?;
             let vctx: ID3D11VideoContext = ctx.cast()?;
 
@@ -156,6 +168,10 @@ impl Renderer {
                 stage: None,
             })
         }
+    }
+
+    pub fn device(&self) -> &ID3D11Device {
+        &self.device
     }
 
     pub fn set_fit(&mut self, fit: Fit) {
@@ -191,12 +207,14 @@ impl Renderer {
         let (w, h) = match frame {
             FrameData::Rgba { width, height, .. } => (*width, *height),
             FrameData::Nv12 { width, height, .. } => (*width, *height),
+            FrameData::Gpu { width, height, .. } => (*width, *height),
         };
         // NV12 surfaces need even dimensions.
         let (w, h) = ((w & !1).max(2), (h & !1).max(2));
         let rgb = matches!(frame, FrameData::Rgba { .. });
-        if self.stage.as_ref().is_none_or(|s| s.frame != (w, h) || s.rgb != rgb) {
-            self.stage = Some(self.build_stage((w, h), rgb)?);
+        let gpu = matches!(frame, FrameData::Gpu { .. });
+        if self.stage.as_ref().is_none_or(|s| s.frame != (w, h) || s.rgb != rgb || s.gpu != gpu) {
+            self.stage = Some(self.build_stage((w, h), rgb, gpu)?);
         }
         let input = self.stage.as_ref().unwrap().input.clone();
         unsafe {
@@ -209,6 +227,18 @@ impl Renderer {
                     bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
                 }
                 self.ctx.UpdateSubresource(&input, 0, None, bgra.as_ptr() as *const _, (w * 4) as u32, 0);
+                return Ok(());
+            }
+            if let FrameData::Gpu { texture, slice, x, y, width, height } = frame {
+                let src = D3D11_BOX {
+                    left: *x,
+                    top: *y,
+                    front: 0,
+                    right: *x + *width,
+                    bottom: *y + *height,
+                    back: 1,
+                };
+                self.ctx.CopySubresourceRegion(&input, 0, 0, 0, 0, *texture, *slice, Some(&src));
                 return Ok(());
             }
             let FrameData::Nv12 { y, uv, y_stride, uv_stride, .. } = frame else {
@@ -236,7 +266,7 @@ impl Renderer {
         Ok(())
     }
 
-    fn build_stage(&self, frame: (u32, u32), rgb: bool) -> Result<Stage> {
+    fn build_stage(&self, frame: (u32, u32), rgb: bool, gpu: bool) -> Result<Stage> {
         let (fw, fh) = frame;
         let (sw, sh) = self.screen;
         unsafe {
@@ -254,6 +284,8 @@ impl Renderer {
             let processor = self.video.CreateVideoProcessor(&enumerator, 0).map_err(|e| anyhow!("processor: {e}"))?;
             let input = if rgb {
                 tex2d(&self.device, DXGI_FORMAT_B8G8R8A8_UNORM, fw, fh, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET)?
+            } else if gpu {
+                tex2d(&self.device, DXGI_FORMAT_NV12, fw, fh, D3D11_USAGE_DEFAULT, D3D11_BIND_DECODER)?
             } else {
                 tex2d(&self.device, DXGI_FORMAT_NV12, fw, fh, D3D11_USAGE_DYNAMIC, D3D11_BIND_DECODER)?
             };
@@ -285,7 +317,7 @@ impl Renderer {
             self.vctx.VideoProcessorSetOutputBackgroundColor(&processor, false, &black);
             self.vctx.VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
 
-            Ok(Stage { frame, rgb, input, input_view, processor, enumerator })
+            Ok(Stage { frame, rgb, gpu, input, input_view, processor, enumerator })
         }
     }
 

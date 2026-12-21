@@ -1,5 +1,6 @@
 //! Video decoding through Windows Media Foundation's Source Reader.
-//! Hardware transforms are enabled; frames come out as NV12 (preferred) or RGB32 fallback.
+//! The GPU decodes when it can: frames arrive as NV12 D3D11 textures and never touch the
+//! CPU. Software decoders still work through a CPU upload path (NV12 or RGB32 fallback).
 //! Only the current frame lives in memory.
 
 use anyhow::{anyhow, Result};
@@ -51,8 +52,31 @@ fn content_size(y: &[u8], uv: &[u8], w: u32, h: u32, ys: u32, uvs: u32) -> (u32,
     (vw as u32, vh as u32)
 }
 
+/// Visible rectangle of a hardware-decoded picture inside its texture, from the media
+/// type's display aperture (`MFVideoArea`: two `MFOffset` then two `LONG`).
+fn display_aperture(mt: &IMFMediaType) -> Option<(u32, u32, u32, u32)> {
+    unsafe {
+        let size = mt.GetBlobSize(&MF_MT_MINIMUM_DISPLAY_APERTURE).ok()? as usize;
+        if size < 16 {
+            return None;
+        }
+        let mut blob = [0u8; 16];
+        mt.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut blob, None).ok()?;
+        parse_aperture(&blob)
+    }
+}
+
+fn parse_aperture(blob: &[u8; 16]) -> Option<(u32, u32, u32, u32)> {
+    let ox = i16::from_le_bytes([blob[2], blob[3]]);
+    let oy = i16::from_le_bytes([blob[6], blob[7]]);
+    let width = u32::from_le_bytes([blob[8], blob[9], blob[10], blob[11]]);
+    let height = u32::from_le_bytes([blob[12], blob[13], blob[14], blob[15]]);
+    (ox >= 0 && oy >= 0 && width > 0 && height > 0).then_some((ox as u32, oy as u32, width, height))
+}
+
 pub struct VideoSource {
     reader: IMFSourceReader,
+    _manager: Option<IMFDXGIDeviceManager>,
     width: u32,
     height: u32,
     rgb: bool,
@@ -74,17 +98,29 @@ unsafe fn set_output(reader: &IMFSourceReader, subtype: &GUID) -> Result<()> {
 }
 
 impl VideoSource {
-    pub fn open(path: &str) -> Result<Self> {
+    pub fn open(path: &str, device: &windows::Win32::Graphics::Direct3D11::ID3D11Device) -> Result<Self> {
         unsafe {
             MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| anyhow!("MFStartup failed: {e}"))?;
             let mut attrs_opt: Option<IMFAttributes> = None;
-            MFCreateAttributes(&mut attrs_opt, 2)?;
+            MFCreateAttributes(&mut attrs_opt, 3)?;
             let attrs = attrs_opt.ok_or_else(|| anyhow!("MFCreateAttributes returned null"))?;
             attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
-            // Our own video processor does the conversion and scaling, and CPU frames keep
-            // the process small: MF's video processor and DXVA each add a GPU session.
             attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 0)?;
-            attrs.SetUINT32(&MF_SOURCE_READER_DISABLE_DXVA, 1)?;
+            attrs.SetUINT32(&MF_SOURCE_READER_DISABLE_DXVA, 0)?;
+            // Hardware decoding returns GPU textures; without a device manager MF falls
+            // back to CPU frames, which the rest of the pipeline still handles.
+            let mut reset_token = 0u32;
+            let mut manager_opt: Option<IMFDXGIDeviceManager> = None;
+            let mut manager = None;
+            if MFCreateDXGIDeviceManager(&mut reset_token, &mut manager_opt).is_ok() {
+                if let Some(m) = manager_opt {
+                    if m.ResetDevice(device, reset_token).is_ok()
+                        && attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &m).is_ok()
+                    {
+                        manager = Some(m);
+                    }
+                }
+            }
 
             let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
             let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attrs)
@@ -118,6 +154,7 @@ impl VideoSource {
 
             Ok(Self {
                 reader,
+                _manager: manager,
                 width,
                 height,
                 rgb,
@@ -130,6 +167,39 @@ impl VideoSource {
                 visible: None,
             })
         }
+    }
+
+    /// A hardware-decoded sample keeps its picture in a D3D11 NV12 texture; hand that
+    /// texture straight to the renderer instead of copying it through the CPU.
+    unsafe fn gpu_frame(&self, sample: &IMFSample) -> Result<Option<Frame>> {
+        use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+        let Ok(buffer) = sample.GetBufferByIndex(0) else {
+            return Ok(None);
+        };
+        let Ok(buffer) = buffer.cast::<IMFDXGIBuffer>() else {
+            return Ok(None);
+        };
+        let slice = buffer.GetSubresourceIndex()?;
+        let mut raw = std::ptr::null_mut::<std::ffi::c_void>();
+        buffer.GetResource(&ID3D11Texture2D::IID, &mut raw)?;
+        if raw.is_null() {
+            return Ok(None);
+        }
+        let texture = ID3D11Texture2D::from_raw(raw);
+        let mut desc = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC::default();
+        texture.GetDesc(&mut desc);
+        let mt = self.reader.GetCurrentMediaType(STREAM)?;
+        let (x, y, width, height) = match display_aperture(&mt) {
+            Some(a) => a,
+            None => (0, 0, desc.Width.min(self.width), desc.Height.min(self.height)),
+        };
+        // NV12 copies need even, in-bounds dimensions.
+        let width = width.min(desc.Width.saturating_sub(x)) & !1;
+        let height = height.min(desc.Height.saturating_sub(y)) & !1;
+        if width < 2 || height < 2 {
+            return Ok(None);
+        }
+        Ok(Some(Frame::Gpu { texture, slice, x, y, width, height }))
     }
 
     unsafe fn extract_nv12(&self, buf: &IMFMediaBuffer) -> Result<Frame> {
@@ -265,6 +335,11 @@ impl VideoSource {
                     }
                 }
                 let Some(sample) = sample else { continue };
+                if !self.rgb {
+                    if let Some(frame) = self.gpu_frame(&sample)? {
+                        return Ok(Some((frame, ts)));
+                    }
+                }
                 let buf = sample.ConvertToContiguousBuffer()?;
                 let mut frame = if self.rgb {
                     self.extract_rgb(&buf)?
@@ -335,6 +410,16 @@ impl Drop for VideoSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aperture_gives_the_visible_rect() {
+        // MFVideoArea for a 1920x1080 picture at the texture origin
+        let blob = [0, 0, 0, 0, 0, 0, 0, 0, 128, 7, 0, 0, 56, 4, 0, 0];
+        assert_eq!(parse_aperture(&blob), Some((0, 0, 1920, 1080)));
+        // negative offset or zero size is rejected
+        assert_eq!(parse_aperture(&[0, 0, 0xff, 0xff, 0, 0, 0, 0, 128, 7, 0, 0, 56, 4, 0, 0]), None);
+        assert_eq!(parse_aperture(&[0; 16]), None);
+    }
 
     #[test]
     fn trims_zero_padded_columns_and_rows() {

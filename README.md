@@ -2,7 +2,8 @@
 
 A free, open-source, low-RAM live wallpaper engine for Windows, written in Rust.
 
-- Video wallpapers (MP4/M4V/MOV/MKV/WMV/AVI) decoded with Windows Media Foundation
+- Video wallpapers (MP4/M4V/MOV/MKV/WMV/AVI) decoded with Windows Media Foundation,
+  on the GPU when the graphics driver supports the codec (software fallback otherwise)
 - Animated GIF and static image wallpapers (PNG/JPG/JPEG/WEBP/BMP)
 - Renders behind the desktop icons through a D3D11 flip-model swapchain, with the GPU
   video processor doing the NV12 conversion and the scaling (no D3D12, no shaders)
