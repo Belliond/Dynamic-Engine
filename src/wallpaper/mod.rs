@@ -92,16 +92,21 @@ fn create_window(parent: HWND) -> Result<HWND> {
     }
 }
 
+/// The private working set, the same number Task Manager shows: memory that is ours
+/// alone. The total working set also counts DLL pages shared with other processes
+/// (the graphics driver's, the ones the NVIDIA overlay injects), which made the
+/// figure in the panel read noticeably higher than Task Manager.
 pub fn current_ram_mb() -> f64 {
+    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2};
     unsafe {
-        let mut counters = windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS::default();
-        let ok = windows::Win32::System::ProcessStatus::K32GetProcessMemoryInfo(
+        let mut counters = PROCESS_MEMORY_COUNTERS_EX2::default();
+        let ok = K32GetProcessMemoryInfo(
             GetCurrentProcess(),
-            &mut counters,
-            std::mem::size_of::<windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS>() as u32,
+            &mut counters as *mut _ as *mut _,
+            std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
         );
         if ok.as_bool() {
-            counters.WorkingSetSize as f64 / (1024.0 * 1024.0)
+            counters.PrivateWorkingSetSize as f64 / (1024.0 * 1024.0)
         } else {
             0.0
         }
