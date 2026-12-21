@@ -7,11 +7,15 @@ description = "Free, low-RAM live wallpaper engine for Windows with a Dynamic Is
 build = "build.rs"
 
 [dependencies]
-slint = { version = "1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-femtovg", "compat-1-2", "accessibility", "raw-window-handle-06"] }
-wgpu = { version = "30.0.2", default-features = false, features = ["std", "dx12", "wgsl", "parking_lot"] }
+slint = { version = "1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2", "accessibility", "raw-window-handle-06"] }
 windows = { version = "0.62.2", features = [
   "Win32_Foundation",
+  "Win32_Security",
   "Win32_Graphics_Gdi",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
   "Win32_System_LibraryLoader",
   "Win32_System_Threading",
   "Win32_System_Com",

@@ -2,16 +2,17 @@
 
 A free, open-source, low-RAM live wallpaper engine for Windows, written in Rust.
 
-- Video wallpapers (MP4/M4V/MOV/MKV/WMV/AVI) decoded with Windows Media Foundation hardware acceleration
+- Video wallpapers (MP4/M4V/MOV/MKV/WMV/AVI) decoded with Windows Media Foundation
 - Animated GIF and static image wallpapers (PNG/JPG/JPEG/WEBP/BMP)
-- Renders behind the desktop icons via a native Win32 + wgpu (DX12) window
+- Renders behind the desktop icons through a D3D11 flip-model swapchain, with the GPU
+  video processor doing the NV12 conversion and the scaling (no D3D12, no shaders)
 - **Dynamic Island**: an always-on-top pill at the top of the screen that temporarily holds files you drop on it. It never copies or moves files; drag files back out, reveal them in Explorer, or let the shelf auto-clear.
 - Fit modes: Fill, Fit, Stretch, Center
 - Tray icon, optional start with Windows, single small process (no WebView2/Electron/FFmpeg)
 
 ## Requirements
 
-- Windows 10/11 (64-bit), a DirectX 12 capable GPU
+- Windows 10/11 (64-bit), a DirectX 11 capable GPU
 
 ## Build
 

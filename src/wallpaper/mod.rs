@@ -1,4 +1,4 @@
-//! Wallpaper engine thread: owns the desktop-hosted window, the wgpu renderer and the
+//! Wallpaper engine thread: owns the desktop-hosted window, the D3D11 renderer and the
 //! active media source. Communicates with the UI through a command channel + shared status.
 
 pub mod desktop;
@@ -53,7 +53,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-fn create_window() -> Result<HWND> {
+fn create_window(parent: HWND) -> Result<HWND> {
     unsafe {
         static REGISTERED: Once = Once::new();
         REGISTERED.call_once(|| {
@@ -76,12 +76,13 @@ fn create_window() -> Result<HWND> {
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
             PCWSTR(class_w.as_ptr()),
             windows::core::w!("Dynamic Engine Wallpaper"),
-            WS_POPUP,
+            // Child from birth: a reparented popup keeps its DWM accent border.
+            WS_CHILD,
             vx,
             vy,
             vw,
             vh,
-            None,
+            Some(parent),
             None,
             Some(hinstance),
             None,
@@ -110,7 +111,7 @@ pub fn current_ram_mb() -> f64 {
 struct Engine {
     status: Arc<Mutex<EngineStatus>>,
     hwnd: Option<HWND>,
-    attached: Option<desktop::Attached>,
+    attached: Option<desktop::Host>,
     renderer: Option<Renderer>,
     source: Option<Source>,
     active_path: Option<String>,
@@ -164,7 +165,15 @@ impl Engine {
         // (Re)create window, renderer and attach to the shell.
         self.renderer = None;
         self.attached = None;
-        let hwnd = match create_window() {
+        let host = match desktop::find_host() {
+            Ok(h) => h,
+            Err(e) => {
+                self.last_error = Some(e.to_string());
+                self.refresh_status();
+                return;
+            }
+        };
+        let hwnd = match create_window(host.hwnd) {
             Ok(h) => h,
             Err(e) => {
                 self.last_error = Some(format!("window: {e}"));
@@ -173,8 +182,8 @@ impl Engine {
             }
         };
         self.hwnd = Some(hwnd);
-        match desktop::attach(hwnd) {
-            Ok(a) => self.attached = Some(a),
+        match desktop::place(hwnd, host) {
+            Ok(()) => self.attached = Some(host),
             Err(e) => {
                 self.last_error = Some(format!("desktop attach: {e}"));
                 self.refresh_status();
@@ -211,16 +220,11 @@ impl Engine {
         }
         self.last_heartbeat = Instant::now();
         if let Some(a) = self.attached {
-            if !desktop::host_alive(a.host) {
-                // Explorer restarted: our child window is gone or orphaned.
-                if let Some(h) = self.hwnd {
-                    if unsafe { IsWindow(Some(h)).as_bool() } {
-                        match desktop::attach(h) {
-                            Ok(new_a) => self.attached = Some(new_a),
-                            Err(_) => self.attached = None,
-                        }
-                    }
-                }
+            if !desktop::host_alive(a.hwnd) {
+                // Explorer restarted: our child died with its parent, so drop the handle
+                // and let ensure_window() rebuild it.
+                self.hwnd = None;
+                self.attached = None;
             }
         }
         // Screen size change (resolution / monitor plugged in)
@@ -228,8 +232,8 @@ impl Engine {
             let (_, _, vw, vh) = desktop::virtual_screen();
             if (vw as u32, vh as u32) != r.screen_size() {
                 r.resize(vw as u32, vh as u32);
-                if let Some(h) = self.hwnd {
-                    let _ = desktop::attach(h);
+                if let (Some(h), Some(a)) = (self.hwnd, self.attached) {
+                    let _ = desktop::place(h, a);
                     self.dirty = true;
                 }
             }
@@ -281,7 +285,7 @@ impl Engine {
         let mut uploaded = false;
         if let (Some(renderer), Some(src)) = (self.renderer.as_mut(), self.source.as_mut()) {
             while let Some(frame) = src.update() {
-                match &frame {
+                let result = match &frame {
                     Frame::Rgba { data, width, height } => renderer.upload(&FrameData::Rgba {
                         data,
                         width: *width,
@@ -295,6 +299,12 @@ impl Engine {
                         y_stride: *y_stride,
                         uv_stride: *uv_stride,
                     }),
+                };
+                if let Err(e) = result {
+                    eprintln!("upload: {e}");
+                    self.last_error = Some(format!("upload: {e}"));
+                    self.refresh_status();
+                    break;
                 }
                 uploaded = true;
             }
@@ -384,9 +394,8 @@ fn engine_main(rx: Receiver<EngineCommand>, settings: Settings, status: Arc<Mute
         std::thread::sleep(Duration::from_millis(sleep_ms));
     }
 
-    // Shutdown: detach and destroy our window cleanly.
+    // Shutdown: destroy our window cleanly.
     if let Some(h) = engine.hwnd {
-        desktop::detach(h);
         unsafe {
             let _ = DestroyWindow(h);
         }

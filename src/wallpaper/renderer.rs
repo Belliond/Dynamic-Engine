@@ -1,13 +1,17 @@
-//! wgpu renderer for the wallpaper window. Draws one fullscreen triangle, converting
-//! RGBA (image/GIF) or NV12 (video) to the swapchain with the selected fit mode.
+//! Presents the wallpaper with D3D11. GDI cannot work here: the desktop host
+//! (`Progman`) is created without a redirection surface, so only a DXGI swapchain
+//! reaches the screen. The hardware video processor does the NV12 -> RGB conversion
+//! and the scaling, so there is no shader and no d3dcompiler in the process.
+
+use anyhow::{anyhow, Result};
+use windows::core::Interface;
+use windows::Win32::Foundation::{HMODULE, HWND, RECT};
+use windows::Win32::Graphics::Direct3D::*;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
 
 use crate::config::Fit;
-use anyhow::{anyhow, Result};
-use std::future::Future;
-use std::num::NonZeroIsize;
-use std::sync::Arc;
-use std::task::{Context, Poll, Wake, Waker};
-use windows::Win32::Foundation::HWND;
 
 pub enum FrameData<'a> {
     Rgba {
@@ -25,514 +29,340 @@ pub enum FrameData<'a> {
     },
 }
 
-const SHADER: &str = r#"
-struct U {
-    scale: vec2<f32>,
-    video: vec2<f32>,
-    screen: vec2<f32>,
-    stretch: f32,
-    _pad: f32,
-};
-@group(0) @binding(0) var<uniform> u: U;
-@group(0) @binding(1) var samp: sampler;
-@group(0) @binding(2) var tex0: texture_2d<f32>;
-@group(0) @binding(3) var tex1: texture_2d<f32>;
-
-struct VOut {
-    @builtin(position) pos: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-};
-
-@vertex
-fn vs(@builtin(vertex_index) i: u32) -> VOut {
-    var out: VOut;
-    let x = f32((i << 1u) & 2u);
-    let y = f32(i & 2u);
-    out.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
-    out.uv = vec2<f32>(x, y);
-    return out;
+/// One blit: destination rectangle and the source region it samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Blit {
+    pub dst: Rect,
+    pub src: Rect,
 }
 
-fn src_uv(uv: vec2<f32>) -> vec3<f32> {
-    if (u.stretch > 0.5) {
-        return vec3<f32>(uv, 1.0);
-    }
-    let px = uv * u.screen;
-    let drawn = u.video * u.scale;
-    let off = (u.screen - drawn) * 0.5;
-    let p = (px - off) / u.scale;
-    let inside = step(0.0, p.x) * step(p.x, u.video.x) * step(0.0, p.y) * step(p.y, u.video.y);
-    return vec3<f32>(p / u.video, inside);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
 }
 
-@fragment
-fn fs_rgba(in: VOut) -> @location(0) vec4<f32> {
-    let s = src_uv(in.uv);
-    let c = textureSample(tex0, samp, clamp(s.xy, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
-    return vec4<f32>(c * s.z, 1.0);
-}
-
-@fragment
-fn fs_nv12(in: VOut) -> @location(0) vec4<f32> {
-    let s = src_uv(in.uv);
-    let uv = clamp(s.xy, vec2<f32>(0.0), vec2<f32>(1.0));
-    let y = textureSample(tex0, samp, uv).r;
-    let c = textureSample(tex1, samp, uv).rg;
-    let yy = clamp((y * 255.0 - 16.0) / 219.0, 0.0, 1.0);
-    let uu = c.r - 0.5;
-    let vv = c.g - 0.5;
-    let rgb = vec3<f32>(
-        yy + 1.402 * vv,
-        yy - 0.344136 * uu - 0.714136 * vv,
-        yy + 1.772 * uu,
-    );
-    return vec4<f32>(clamp(rgb * s.z, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
-}
-"#;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Uniforms {
-    scale: [f32; 2],
-    video: [f32; 2],
-    screen: [f32; 2],
-    stretch: f32,
-    _pad: f32,
-}
-
-/// `(scale, stretch_flag)` for the shader's fit transform.
-pub fn fit_uniform(fit: Fit, screen: (u32, u32), video: (u32, u32)) -> (f32, f32) {
-    let sw = screen.0.max(1) as f32;
-    let sh = screen.1.max(1) as f32;
-    let vw = video.0.max(1) as f32;
-    let vh = video.1.max(1) as f32;
+/// Layout of the source in the client area for each fit mode.
+pub fn layout(fit: Fit, client: (i32, i32), video: (i32, i32)) -> Blit {
+    let (cw, ch) = (client.0.max(1), client.1.max(1));
+    let (vw, vh) = (video.0.max(1), video.1.max(1));
+    let full_src = Rect { x: 0, y: 0, w: vw, h: vh };
+    let full_dst = Rect { x: 0, y: 0, w: cw, h: ch };
     match fit {
-        Fit::Fill => ((sw / vw).max(sh / vh), 0.0),
-        Fit::Fit => ((sw / vw).min(sh / vh), 0.0),
-        Fit::Center => (1.0, 0.0),
-        Fit::Stretch => (1.0, 1.0),
-    }
-}
-
-struct NoopWake;
-impl Wake for NoopWake {
-    fn wake(self: Arc<Self>) {}
-}
-
-fn block_on<F: Future>(fut: F) -> F::Output {
-    let waker = Waker::from(Arc::new(NoopWake));
-    let mut cx = Context::from_waker(&waker);
-    let mut fut = std::pin::pin!(fut);
-    loop {
-        match fut.as_mut().poll(&mut cx) {
-            Poll::Ready(v) => return v,
-            Poll::Pending => std::thread::yield_now(),
+        Fit::Stretch => Blit { dst: full_dst, src: full_src },
+        Fit::Center => {
+            let (w, h) = (vw.min(cw), vh.min(ch));
+            Blit {
+                dst: Rect { x: (cw - w) / 2, y: (ch - h) / 2, w, h },
+                src: Rect { x: (vw - w) / 2, y: (vh - h) / 2, w, h },
+            }
+        }
+        Fit::Fit => {
+            // whole picture visible, letterboxed
+            let scale = (cw as f32 / vw as f32).min(ch as f32 / vh as f32);
+            let (w, h) = (((vw as f32 * scale) as i32).max(1), ((vh as f32 * scale) as i32).max(1));
+            Blit {
+                dst: Rect { x: (cw - w) / 2, y: (ch - h) / 2, w, h },
+                src: full_src,
+            }
+        }
+        Fit::Fill => {
+            // covers the client, cropping the longer side
+            let scale = (cw as f32 / vw as f32).max(ch as f32 / vh as f32);
+            let (sw, sh) = (
+                ((cw as f32 / scale) as i32).clamp(1, vw),
+                ((ch as f32 / scale) as i32).clamp(1, vh),
+            );
+            Blit {
+                dst: full_dst,
+                src: Rect { x: (vw - sw) / 2, y: (vh - sh) / 2, w: sw, h: sh },
+            }
         }
     }
 }
 
-enum Current {
-    Rgba {
-        w: u32,
-        h: u32,
-        texture: wgpu::Texture,
-        bind_group: wgpu::BindGroup,
-    },
-    Nv12 {
-        w: u32,
-        h: u32,
-        y_tex: wgpu::Texture,
-        uv_tex: wgpu::Texture,
-        bind_group: wgpu::BindGroup,
-    },
+/// Everything tied to one (frame size, frame format, screen size) combination.
+struct Stage {
+    frame: (u32, u32),
+    rgb: bool,
+    input: ID3D11Texture2D,
+    input_view: ID3D11VideoProcessorInputView,
+    processor: ID3D11VideoProcessor,
+    enumerator: ID3D11VideoProcessorEnumerator,
 }
 
 pub struct Renderer {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
-    pipeline_rgba: wgpu::RenderPipeline,
-    pipeline_nv12: wgpu::RenderPipeline,
-    layout_rgba: wgpu::BindGroupLayout,
-    layout_nv12: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
-    uniform_buf: wgpu::Buffer,
-    fit: Fit,
+    device: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    video: ID3D11VideoDevice,
+    vctx: ID3D11VideoContext,
+    swap: IDXGISwapChain1,
     screen: (u32, u32),
-    video: (u32, u32),
-    current: Option<Current>,
+    fit: Fit,
+    stage: Option<Stage>,
 }
 
 impl Renderer {
     pub fn new(hwnd: HWND, width: u32, height: u32) -> Result<Self> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let raw_hwnd = NonZeroIsize::new(hwnd.0 as isize).ok_or_else(|| anyhow!("null hwnd"))?;
-        let mut wh = raw_window_handle::Win32WindowHandle::new(raw_hwnd);
-        wh.hinstance = NonZeroIsize::new(
-            unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?.0 as isize },
-        );
-        let surface = unsafe {
-            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-                raw_display_handle: Some(raw_window_handle::RawDisplayHandle::Windows(
-                    raw_window_handle::WindowsDisplayHandle::new(),
-                )),
-                raw_window_handle: raw_window_handle::RawWindowHandle::Win32(wh),
+        let (width, height) = (width.max(1), height.max(1));
+        unsafe {
+            let mut device = None;
+            let mut ctx = None;
+            let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut ctx),
+            )?;
+            let device = device.ok_or_else(|| anyhow!("no D3D11 device"))?;
+            let ctx = ctx.ok_or_else(|| anyhow!("no D3D11 context"))?;
+            let video: ID3D11VideoDevice = device.cast()?;
+            let vctx: ID3D11VideoContext = ctx.cast()?;
+
+            let adapter = device.cast::<IDXGIDevice>()?.GetAdapter()?;
+            let factory: IDXGIFactory2 = adapter.GetParent()?;
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: width,
+                Height: height,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: false.into(),
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                Flags: 0,
+            };
+            let swap = factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)?;
+            let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+
+            Ok(Self {
+                device,
+                ctx,
+                video,
+                vctx,
+                swap,
+                screen: (width, height),
+                fit: Fit::Fill,
+                stage: None,
             })
-        }?;
-
-        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
-        }))
-        .map_err(|e| anyhow!("no suitable GPU adapter: {e}"))?;
-
-        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("dynamic-engine"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
-            trace: wgpu::Trace::Off,
-        }))?;
-
-        let width = width.max(1);
-        let height = height.max(1);
-        let mut config = surface
-            .get_default_config(&adapter, width, height)
-            .ok_or_else(|| anyhow!("surface not supported by adapter"))?;
-        let caps = surface.get_capabilities(&adapter);
-        config.format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
-            .unwrap_or(config.format);
-        config.present_mode = wgpu::PresentMode::Fifo;
-        config.desired_maximum_frame_latency = 1;
-        config.width = width;
-        config.height = height;
-        surface.configure(&device, &config);
-
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("wallpaper-shader"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
-
-        let uniform_entry = wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let sampler_entry = wgpu::BindGroupLayoutEntry {
-            binding: 1,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-            count: None,
-        };
-        let tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
-
-        let layout_rgba = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("layout-rgba"),
-            entries: &[uniform_entry, sampler_entry, tex_entry(2)],
-        });
-        let layout_nv12 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("layout-nv12"),
-            entries: &[uniform_entry, sampler_entry, tex_entry(2), tex_entry(3)],
-        });
-
-        let make_pipeline = |layout: &wgpu::BindGroupLayout, entry: &str, label: &str| {
-            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(label),
-                bind_group_layouts: &[Some(layout)],
-                immediate_size: 0,
-            });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&pl),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[],
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(entry),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: config.format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let pipeline_rgba = make_pipeline(&layout_rgba, "fs_rgba", "pipeline-rgba");
-        let pipeline_nv12 = make_pipeline(&layout_nv12, "fs_nv12", "pipeline-nv12");
-
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("linear-clamp"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-
-        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("uniforms"),
-            size: std::mem::size_of::<Uniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let r = Self {
-            device,
-            queue,
-            surface,
-            config,
-            pipeline_rgba,
-            pipeline_nv12,
-            layout_rgba,
-            layout_nv12,
-            sampler,
-            uniform_buf,
-            fit: Fit::Fill,
-            screen: (width, height),
-            video: (width, height),
-            current: None,
-        };
-        r.write_uniforms();
-        Ok(r)
+        }
     }
 
     pub fn set_fit(&mut self, fit: Fit) {
         self.fit = fit;
-        self.write_uniforms();
     }
 
-    /// Drops the current frame textures; the next draw() presents black.
+    /// Drops the current frame; the next draw() paints the desktop black.
     pub fn clear(&mut self) {
-        self.current = None;
+        self.stage = None;
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
-        let width = width.max(1);
-        let height = height.max(1);
-        if self.screen == (width, height) {
+        let (w, h) = (width.max(1), height.max(1));
+        if (w, h) == self.screen {
             return;
         }
-        self.screen = (width, height);
-        self.config.width = width;
-        self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
-        self.write_uniforms();
+        self.screen = (w, h);
+        self.stage = None;
+        unsafe {
+            if self.swap.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)).is_err() {
+                self.screen = (0, 0);
+            }
+        }
     }
 
     pub fn screen_size(&self) -> (u32, u32) {
         self.screen
     }
 
-    fn write_uniforms(&self) {
-        let (scale, stretch) = fit_uniform(self.fit, self.screen, self.video);
-        let u = Uniforms {
-            scale: [scale, scale],
-            video: [self.video.0 as f32, self.video.1 as f32],
-            screen: [self.screen.0 as f32, self.screen.1 as f32],
-            stretch,
-            _pad: 0.0,
+    /// Copies a decoded frame into the input texture, rebuilding the pipeline when
+    /// the frame size changes.
+    pub fn upload(&mut self, frame: &FrameData) -> Result<()> {
+        let (w, h) = match frame {
+            FrameData::Rgba { width, height, .. } => (*width, *height),
+            FrameData::Nv12 { width, height, .. } => (*width, *height),
         };
-        let bytes = unsafe {
-            std::slice::from_raw_parts(&u as *const Uniforms as *const u8, std::mem::size_of::<Uniforms>())
-        };
-        self.queue.write_buffer(&self.uniform_buf, 0, bytes);
-    }
-
-    fn create_tex(&self, label: &str, w: u32, h: u32, format: wgpu::TextureFormat) -> wgpu::Texture {
-        self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d {
-                width: w.max(1),
-                height: h.max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        })
-    }
-
-    /// Uploads a decoded frame, recreating textures when the format or size changed.
-    pub fn upload(&mut self, frame: &FrameData) {
-        match frame {
-            FrameData::Rgba { data, width, height } => {
-                let (w, h) = (*width, *height);
-                if !matches!(self.current, Some(Current::Rgba { w: cw, h: ch, .. }) if cw == w && ch == h) {
-                    let texture = self.create_tex("rgba", w, h, wgpu::TextureFormat::Rgba8Unorm);
-                    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                    let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("bg-rgba"),
-                        layout: &self.layout_rgba,
-                        entries: &[
-                            wgpu::BindGroupEntry { binding: 0, resource: self.uniform_buf.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&view) },
-                        ],
-                    });
-                    self.current = Some(Current::Rgba { w, h, texture, bind_group });
-                    self.video = (w, h);
-                    self.write_uniforms();
-                }
-                if let Some(Current::Rgba { texture, .. }) = &self.current {
-                    self.queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        data,
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(w * 4),
-                            rows_per_image: Some(h),
-                        },
-                        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                    );
-                }
-            }
-            FrameData::Nv12 { y, uv, width, height, y_stride, uv_stride } => {
-                let (w, h) = (*width, *height);
-                let uw = w.div_ceil(2);
-                let uh = h.div_ceil(2);
-                if !matches!(self.current, Some(Current::Nv12 { w: cw, h: ch, .. }) if cw == w && ch == h) {
-                    let y_tex = self.create_tex("y", w, h, wgpu::TextureFormat::R8Unorm);
-                    let uv_tex = self.create_tex("uv", uw, uh, wgpu::TextureFormat::Rg8Unorm);
-                    let vy = y_tex.create_view(&wgpu::TextureViewDescriptor::default());
-                    let vuv = uv_tex.create_view(&wgpu::TextureViewDescriptor::default());
-                    let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("bg-nv12"),
-                        layout: &self.layout_nv12,
-                        entries: &[
-                            wgpu::BindGroupEntry { binding: 0, resource: self.uniform_buf.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&vy) },
-                            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&vuv) },
-                        ],
-                    });
-                    self.current = Some(Current::Nv12 { w, h, y_tex, uv_tex, bind_group });
-                    self.video = (w, h);
-                    self.write_uniforms();
-                }
-                if let Some(Current::Nv12 { y_tex, uv_tex, .. }) = &self.current {
-                    self.queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: y_tex,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        y,
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(*y_stride),
-                            rows_per_image: Some(h),
-                        },
-                        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                    );
-                    self.queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: uv_tex,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        uv,
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(*uv_stride),
-                            rows_per_image: Some(uh),
-                        },
-                        wgpu::Extent3d { width: uw, height: uh, depth_or_array_layers: 1 },
-                    );
-                }
-            }
+        // NV12 surfaces need even dimensions.
+        let (w, h) = ((w & !1).max(2), (h & !1).max(2));
+        let rgb = matches!(frame, FrameData::Rgba { .. });
+        if self.stage.as_ref().is_none_or(|s| s.frame != (w, h) || s.rgb != rgb) {
+            self.stage = Some(self.build_stage((w, h), rgb)?);
         }
-    }
-
-    /// Presents the current frame (or black if nothing was uploaded yet).
-    pub fn draw(&mut self) -> Result<()> {
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
+        let input = self.stage.as_ref().unwrap().input.clone();
+        unsafe {
+            if let FrameData::Rgba { data, .. } = frame {
+                // The video processor only takes an RGB input view on a render-target
+                // texture, and those cannot be mapped, so stage the swap in memory.
+                let (w, h) = (w as usize, h as usize);
+                let mut bgra = Vec::with_capacity(w * h * 4);
+                for px in data.chunks_exact(4) {
+                    bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                }
+                self.ctx.UpdateSubresource(&input, 0, None, bgra.as_ptr() as *const _, (w * 4) as u32, 0);
                 return Ok(());
             }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return Ok(()),
-            wgpu::CurrentSurfaceTexture::Validation => return Err(anyhow!("surface validation error")),
-        };
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("de") });
-        {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("wallpaper"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            match &self.current {
-                Some(Current::Rgba { bind_group, .. }) => {
-                    pass.set_pipeline(&self.pipeline_rgba);
-                    pass.set_bind_group(0, bind_group, &[]);
-                    pass.draw(0..3, 0..1);
-                }
-                Some(Current::Nv12 { bind_group, .. }) => {
-                    pass.set_pipeline(&self.pipeline_nv12);
-                    pass.set_bind_group(0, bind_group, &[]);
-                    pass.draw(0..3, 0..1);
-                }
-                None => {}
+            let FrameData::Nv12 { y, uv, y_stride, uv_stride, .. } = frame else {
+                unreachable!()
+            };
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            self.ctx.Map(&input, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut map))?;
+            let pitch = map.RowPitch as usize;
+            let base = map.pData as *mut u8;
+            let w = w as usize;
+            let h = h as usize;
+            let y_len = pitch * h;
+            let plane = std::slice::from_raw_parts_mut(base, y_len + pitch * h.div_ceil(2));
+            for row in 0..h {
+                let src = row * *y_stride as usize;
+                plane[row * pitch..row * pitch + w].copy_from_slice(&y[src..src + w]);
             }
+            for row in 0..h.div_ceil(2) {
+                let src = row * *uv_stride as usize;
+                let dst = y_len + row * pitch;
+                plane[dst..dst + w].copy_from_slice(&uv[src..src + w]);
+            }
+            self.ctx.Unmap(&input, 0);
         }
-        self.queue.submit(Some(enc.finish()));
-        self.queue.present(frame);
         Ok(())
     }
+
+    fn build_stage(&self, frame: (u32, u32), rgb: bool) -> Result<Stage> {
+        let (fw, fh) = frame;
+        let (sw, sh) = self.screen;
+        unsafe {
+            let rate = DXGI_RATIONAL { Numerator: 30, Denominator: 1 };
+            let enumerator = self.video.CreateVideoProcessorEnumerator(&D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputFrameRate: rate,
+                InputWidth: fw,
+                InputHeight: fh,
+                OutputFrameRate: rate,
+                OutputWidth: sw,
+                OutputHeight: sh,
+                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+            }).map_err(|e| anyhow!("enumerator: {e}"))?;
+            let processor = self.video.CreateVideoProcessor(&enumerator, 0).map_err(|e| anyhow!("processor: {e}"))?;
+            let input = if rgb {
+                tex2d(&self.device, DXGI_FORMAT_B8G8R8A8_UNORM, fw, fh, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET)?
+            } else {
+                tex2d(&self.device, DXGI_FORMAT_NV12, fw, fh, D3D11_USAGE_DYNAMIC, D3D11_BIND_DECODER)?
+            };
+            let mut input_view = None;
+            self.video.CreateVideoProcessorInputView(
+                &input,
+                &enumerator,
+                &D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                    FourCC: 0,
+                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 },
+                    },
+                },
+                Some(&mut input_view),
+            ).map_err(|e| anyhow!("input view: {e}"))?;
+            let input_view = input_view.ok_or_else(|| anyhow!("no video processor input view"))?;
+
+            // BT.601 limited-range input (what decoders emit), full-range RGB output.
+            let stream_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: if rgb { 0 } else { 1 << 4 } };
+            self.vctx.VideoProcessorSetStreamColorSpace(&processor, 0, &stream_cs);
+            let output_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
+            self.vctx.VideoProcessorSetOutputColorSpace(&processor, &output_cs);
+            let black = D3D11_VIDEO_COLOR {
+                Anonymous: D3D11_VIDEO_COLOR_0 {
+                    RGBA: D3D11_VIDEO_COLOR_RGBA { R: 0.0, G: 0.0, B: 0.0, A: 1.0 },
+                },
+            };
+            self.vctx.VideoProcessorSetOutputBackgroundColor(&processor, false, &black);
+            self.vctx.VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+
+            Ok(Stage { frame, rgb, input, input_view, processor, enumerator })
+        }
+    }
+
+    /// Blits the current frame into the window and presents it.
+    pub fn draw(&mut self) -> Result<()> {
+        unsafe {
+            let Some(stage) = &self.stage else {
+                let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
+                let mut rtv = None;
+                self.device.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
+                if let Some(rtv) = rtv {
+                    self.ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+                }
+                self.swap.Present(1, DXGI_PRESENT(0)).ok()?;
+                return Ok(());
+            };
+            let blit = layout(self.fit, (self.screen.0 as i32, self.screen.1 as i32), (stage.frame.0 as i32, stage.frame.1 as i32));
+            let src = to_rect(blit.src);
+            let dst = to_rect(blit.dst);
+            self.vctx.VideoProcessorSetStreamSourceRect(&stage.processor, 0, true, Some(&src));
+            self.vctx.VideoProcessorSetStreamDestRect(&stage.processor, 0, true, Some(&dst));
+            self.vctx.VideoProcessorSetOutputTargetRect(&stage.processor, false, None);
+            let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: true.into(),
+                OutputIndex: 0,
+                InputFrameOrField: 0,
+                pInputSurface: std::mem::ManuallyDrop::new(Some(stage.input_view.clone())),
+                ..Default::default()
+            };
+            let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
+            let mut output_view = None;
+            self.video.CreateVideoProcessorOutputView(
+                &back,
+                &stage.enumerator,
+                &D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                    ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                    },
+                },
+                Some(&mut output_view),
+            )?;
+            let output_view = output_view.ok_or_else(|| anyhow!("no video processor output view"))?;
+            self.vctx.VideoProcessorBlt(&stage.processor, &output_view, 0, &[stream])?;
+            let _ = self.swap.Present(1, DXGI_PRESENT(0));
+        }
+        Ok(())
+    }
+}
+
+fn to_rect(r: Rect) -> RECT {
+    RECT { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h }
+}
+
+unsafe fn tex2d(
+    device: &ID3D11Device,
+    format: DXGI_FORMAT,
+    w: u32,
+    h: u32,
+    usage: D3D11_USAGE,
+    bind: D3D11_BIND_FLAG,
+) -> Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: usage,
+        BindFlags: bind.0 as u32,
+        CPUAccessFlags: if usage == D3D11_USAGE_DYNAMIC { D3D11_CPU_ACCESS_WRITE.0 as u32 } else { 0 },
+        MiscFlags: 0,
+    };
+    let mut tex = None;
+    device.CreateTexture2D(&desc, None, Some(&mut tex)).map_err(|e| anyhow!("texture {w}x{h} fmt={} bind={}: {e}", format.0, bind.0))?;
+    tex.ok_or_else(|| anyhow!("no texture"))
 }
 
 #[cfg(test)]
@@ -540,18 +370,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fit_uniform_modes() {
-        // portrait video (1080x1920) on a landscape screen (1920x1080)
-        let screen = (1920, 1080);
-        let video = (1080, 1920);
-        let (fill, f) = fit_uniform(Fit::Fill, screen, video);
-        assert_eq!(f, 0.0);
-        assert!((fill - 1920.0f32 / 1080.0).abs() < 1e-4);
-        let (fit, _) = fit_uniform(Fit::Fit, screen, video);
-        assert!((fit - 1080.0f32 / 1920.0).min(1920.0 / 1080.0) < 1e-4);
-        assert!((fit - 0.5625).abs() < 1e-4);
-        let (stretch, flag) = fit_uniform(Fit::Stretch, screen, video);
-        assert_eq!((stretch, flag), (1.0, 1.0));
-        assert_eq!(fit_uniform(Fit::Center, screen, video), (1.0, 0.0));
+    fn fill_crops_the_long_side() {
+        // portrait video on a landscape client: crop top and bottom, fill the width
+        let b = layout(Fit::Fill, (1920, 1080), (1080, 1920));
+        assert_eq!(b.dst, Rect { x: 0, y: 0, w: 1920, h: 1080 });
+        assert_eq!(b.src.w, 1080);
+        assert_eq!(b.src.h, 1080 * 1080 / 1920);
+        assert_eq!(b.src.y, (1920 - b.src.h) / 2);
+    }
+
+    #[test]
+    fn fit_letterboxes_and_centers() {
+        let b = layout(Fit::Fit, (1920, 1080), (1080, 1920));
+        assert_eq!(b.src, Rect { x: 0, y: 0, w: 1080, h: 1920 });
+        assert_eq!(b.dst.h, 1080);
+        assert_eq!(b.dst.w, 1080 * 1080 / 1920);
+        assert_eq!(b.dst.x, (1920 - b.dst.w) / 2);
+    }
+
+    #[test]
+    fn center_keeps_native_size() {
+        let b = layout(Fit::Center, (1920, 1080), (1080, 1920));
+        assert_eq!((b.dst.w, b.dst.h), (1080, 1080));
+        assert_eq!((b.src.w, b.src.h), (1080, 1080));
     }
 }

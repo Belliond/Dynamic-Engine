@@ -25,6 +25,32 @@ fn schedule(base: Instant, last_due: Option<Instant>, interval: Duration, now: I
     due
 }
 
+/// Decoders pad the picture to 16-px alignment and MF hands us the padded size with no
+/// aperture. The pad is literally zeroed (Y=0, chroma=0), which no real picture produces
+/// (black is Y=16, chroma=128), so it shows up as a green edge. Trim it once per file.
+fn content_size(y: &[u8], uv: &[u8], w: u32, h: u32, ys: u32, uvs: u32) -> (u32, u32) {
+    // alignment padding never exceeds one macroblock (16 px); cap so a black frame
+    // cannot eat real content
+    const MAX: usize = 16;
+    let (w, h, ys, uvs) = (w as usize, h as usize, ys as usize, uvs as usize);
+    let chroma = |r: usize, x: usize| {
+        let i = (r / 2) * uvs + (x / 2) * 2;
+        i + 1 < uv.len() && uv[i] == 0 && uv[i + 1] == 0
+    };
+    let luma = |r: usize, x: usize| y[r * ys + x] == 0;
+    let pad_col = |x: usize| (0..h).all(|r| luma(r, x) && chroma(r, x));
+    let pad_row = |r: usize| (0..w).all(|x| luma(r, x) && chroma(r, x));
+    let mut vw = w;
+    while vw > 1 && w - vw < MAX && pad_col(vw - 1) {
+        vw -= 1;
+    }
+    let mut vh = h;
+    while vh > 1 && h - vh < MAX && pad_row(vh - 1) {
+        vh -= 1;
+    }
+    (vw as u32, vh as u32)
+}
+
 pub struct VideoSource {
     reader: IMFSourceReader,
     width: u32,
@@ -36,6 +62,7 @@ pub struct VideoSource {
     interval: Duration,
     last_due: Option<Instant>,
     pending: Option<(Frame, Instant)>,
+    visible: Option<(u32, u32)>,
 }
 
 unsafe fn set_output(reader: &IMFSourceReader, subtype: &GUID) -> Result<()> {
@@ -54,7 +81,10 @@ impl VideoSource {
             MFCreateAttributes(&mut attrs_opt, 2)?;
             let attrs = attrs_opt.ok_or_else(|| anyhow!("MFCreateAttributes returned null"))?;
             attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
-            attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
+            // Our own video processor does the conversion and scaling, and CPU frames keep
+            // the process small: MF's video processor and DXVA each add a GPU session.
+            attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 0)?;
+            attrs.SetUINT32(&MF_SOURCE_READER_DISABLE_DXVA, 1)?;
 
             let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
             let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attrs)
@@ -97,6 +127,7 @@ impl VideoSource {
                 interval,
                 last_due: None,
                 pending: None,
+                visible: None,
             })
         }
     }
@@ -228,17 +259,27 @@ impl VideoSource {
                             if w > 0 && h > 0 {
                                 self.width = w;
                                 self.height = h;
+                                self.visible = None;
                             }
                         }
                     }
                 }
                 let Some(sample) = sample else { continue };
                 let buf = sample.ConvertToContiguousBuffer()?;
-                let frame = if self.rgb {
+                let mut frame = if self.rgb {
                     self.extract_rgb(&buf)?
                 } else {
                     self.extract_nv12(&buf)?
                 };
+                if self.visible.is_none() {
+                    if let Frame::Nv12 { y, uv, width, height, y_stride, uv_stride } = &frame {
+                        self.visible = Some(content_size(y, uv, *width, *height, *y_stride, *uv_stride));
+                    }
+                }
+                if let (Some((vw, vh)), Frame::Nv12 { width, height, .. }) = (self.visible, &mut frame) {
+                    *width = vw.max(1);
+                    *height = vh.max(1);
+                }
                 return Ok(Some((frame, ts)));
             }
             Ok(None)
@@ -294,6 +335,40 @@ impl Drop for VideoSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trims_zero_padded_columns_and_rows() {
+        // 8x4 picture, real content 6x3, pad column/row zeroed like a decoder surface
+        let (w, h) = (8usize, 4usize);
+        let mut y = vec![0u8; w * h];
+        let mut uv = vec![128u8; w * 2];
+        for r in 0..3 {
+            for x in 0..6 {
+                y[r * w + x] = 100;
+            }
+        }
+        // pad column 6..8 and pad row 3 stay zero in both planes
+        for r in 0..h {
+            for x in 6..w {
+                y[r * w + x] = 0;
+            }
+        }
+        for i in 6..8 {
+            uv[i] = 0;
+        }
+        for i in 8..uv.len() {
+            uv[i] = 0;
+        }
+        assert_eq!(content_size(&y, &uv, 8, 4, 8, 8), (6, 3));
+    }
+
+    #[test]
+    fn keeps_black_content() {
+        // real black is Y=16 / chroma=128 and must not be trimmed
+        let y = vec![16u8; 16 * 4];
+        let uv = vec![128u8; 16 * 2];
+        assert_eq!(content_size(&y, &uv, 16, 4, 16, 32), (16, 4));
+    }
 
     #[test]
     fn pacing_never_runs_faster_than_the_interval() {

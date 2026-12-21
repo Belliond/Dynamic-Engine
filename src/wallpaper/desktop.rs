@@ -22,12 +22,10 @@ pub enum HostKind {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Attached {
-    pub host: HWND,
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+pub struct Host {
+    pub hwnd: HWND,
+    pub kind: HostKind,
+    pub behind: Option<HWND>,
 }
 
 pub fn host_alive(host: HWND) -> bool {
@@ -48,8 +46,10 @@ unsafe fn find_defview_elsewhere() -> Option<HWND> {
     found
 }
 
-/// Finds the wallpaper host window and reparents `hwnd` into it, sized to the virtual screen.
-pub fn attach(hwnd: HWND) -> Result<Attached> {
+/// Finds the wallpaper host window. Our window is created as a child of it from the
+/// start: a popup that gets reparented afterwards stays a DWM window, and Windows then
+/// paints its accent border along the desktop edges.
+pub fn find_host() -> Result<Host> {
     unsafe {
         let progman = FindWindowW(windows::core::w!("Progman"), PCWSTR::null())
             .map_err(|_| anyhow!("Progman window not found (Explorer not running?)"))?;
@@ -63,7 +63,7 @@ pub fn attach(hwnd: HWND) -> Result<Attached> {
             .ok()
             .or_else(|| find_defview_elsewhere());
 
-        let (host, kind, behind) = match defview {
+        let (hwnd, kind, behind) = match defview {
             Some(defview) => {
                 let parent = GetParent(defview).unwrap_or(progman);
                 if parent == progman {
@@ -81,7 +81,13 @@ pub fn attach(hwnd: HWND) -> Result<Attached> {
             }
             None => (progman, HostKind::Progman, None),
         };
+        Ok(Host { hwnd, kind, behind })
+    }
+}
 
+/// Styles, sizes and shows `hwnd` (already a child of `host`) as the desktop layer.
+pub fn place(hwnd: HWND, host: Host) -> Result<()> {
+    unsafe {
         // A popup cannot be reparented as-is: turn it into a real child window.
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let new_style = (style & !(WS_POPUP.0 as isize)) | WS_CHILD.0 as isize;
@@ -92,26 +98,24 @@ pub fn attach(hwnd: HWND) -> Result<Attached> {
         let mut new_ex = (ex | WS_EX_TRANSPARENT.0 as isize | WS_EX_NOACTIVATE.0 as isize | WS_EX_TOOLWINDOW.0 as isize)
             & !(WS_EX_APPWINDOW.0 as isize);
         // Children of Progman are only painted when layered.
-        if matches!(kind, HostKind::ProgmanChild | HostKind::Progman) {
+        if matches!(host.kind, HostKind::ProgmanChild | HostKind::Progman) {
             new_ex |= WS_EX_LAYERED.0 as isize;
         }
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
-        if matches!(kind, HostKind::ProgmanChild | HostKind::Progman) {
+        if matches!(host.kind, HostKind::ProgmanChild | HostKind::Progman) {
             let _ = SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), 255, LWA_ALPHA);
         }
 
-        SetParent(hwnd, Some(host)).map_err(|e| anyhow!("SetParent failed: {e}"))?;
-
         // Position relative to the host's client area so we cover the whole virtual screen.
         let mut host_rect = RECT::default();
-        let _ = GetWindowRect(host, &mut host_rect);
+        let _ = GetWindowRect(host.hwnd, &mut host_rect);
         let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
         let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
         let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
         SetWindowPos(
             hwnd,
-            behind,
+            host.behind,
             vx - host_rect.left,
             vy - host_rect.top,
             vw,
@@ -119,8 +123,7 @@ pub fn attach(hwnd: HWND) -> Result<Attached> {
             SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
         )
         .map_err(|e| anyhow!("SetWindowPos failed: {e}"))?;
-
-        Ok(Attached { host })
+        Ok(())
     }
 }
 
@@ -134,16 +137,4 @@ pub fn virtual_screen() -> (i32, i32, i32, i32) {
             GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
         )
     }
-}
-
-/// Detaches our window from the shell before it is destroyed.
-pub fn detach(hwnd: HWND) {
-    unsafe {
-        let _ = SetParent(hwnd, None);
-    }
-}
-
-#[allow(dead_code)]
-fn _assert_wide_used() {
-    let _ = wide("");
 }
