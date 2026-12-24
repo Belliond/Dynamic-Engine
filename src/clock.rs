@@ -180,18 +180,15 @@ impl ClockCtx {
         HWND(self.hwnd.get() as *mut c_void)
     }
 
-    /// Builds a fresh Slint window with its HWND created and hidden natively
+    /// Builds a fresh Slint window with its HWND created hidden by the event loop
     /// until `tick` parents it to the desktop host and shows it.
     fn new_window() -> anyhow::Result<ClockWindow> {
         let window = ClockWindow::new()?;
         window.set_day_font(SharedString::from(day_font()));
-        // Shown once so winit creates the HWND; afterwards only shown natively.
+        // Show then hide before the event loop: winit still creates the HWND at
+        // startup, but never presents it as a top-level window.
         window.show()?;
-        if let Some(hwnd) = crate::ui::hwnd_of(&window.window()) {
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-            }
-        }
+        window.hide()?;
         Ok(window)
     }
 
@@ -243,7 +240,15 @@ impl ClockCtx {
         let Ok(host) = desktop::find_host() else {
             return false;
         };
+        // Let Slint render and apply its own styles while the HWND is still hidden;
+        // the child/layered styles below then win and the first real show is final.
+        if !window.window().is_visible() {
+            let _ = window.show();
+        }
         unsafe {
+            // Hide before restyling/reparenting: a visible conversion keeps a stale
+            // classic title-bar frame on the child window.
+            let _ = ShowWindow(hwnd, SW_HIDE);
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
             let new_style = (style
                 & !(WS_POPUP.0 as isize
@@ -306,14 +311,6 @@ impl ClockCtx {
             *self.host.borrow_mut() = None;
             return;
         }
-        if !self.visible.get() {
-            unsafe {
-                let _ = ShowWindow(self.native_hwnd(), SW_SHOWNOACTIVATE);
-            }
-            self.visible.set(true);
-            self.applied.borrow_mut().positioned = false;
-        }
-
         let now = unsafe { GetLocalTime() };
         let fmt = if CLOCK_DATE_FORMATS.contains(&date_fmt.as_str()) {
             date_fmt.as_str()
@@ -353,7 +350,13 @@ impl ClockCtx {
             window.set_time_text(SharedString::from(&time));
             applied.time = time;
         }
-        if !applied.positioned || applied.x != x || applied.y != y || applied.w != w || applied.h != h {
+        if !applied.positioned
+            || !self.visible.get()
+            || applied.x != x
+            || applied.y != y
+            || applied.w != w
+            || applied.h != h
+        {
             let flags = SWP_NOACTIVATE
                 | SWP_SHOWWINDOW
                 | if applied.positioned { SWP_NOZORDER } else { SWP_FRAMECHANGED };
@@ -365,6 +368,7 @@ impl ClockCtx {
             applied.w = w;
             applied.h = h;
             applied.positioned = true;
+            self.visible.set(true);
         }
     }
 }
