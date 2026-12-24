@@ -108,7 +108,11 @@ fn run() -> anyhow::Result<()> {
                     ui::focus_library(&w);
                     lib_focused = true;
                 }
-                ui::refresh_library(&w, &timer_core);
+                // Hidden library: nothing to refresh; skip the settings clone, row
+                // diffing and RAM query while the window is not on screen.
+                if w.window().is_visible() {
+                    ui::refresh_library(&w, &timer_core);
+                }
             }
         },
     );

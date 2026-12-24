@@ -154,6 +154,11 @@ pub fn fullscreen_app_in_front() -> bool {
         if pid == std::process::id() {
             return false;
         }
+        // Shell surfaces such as "Windows Input Experience" are cloaked or
+        // transparent and cover the screen without hiding the desktop.
+        if window_cloaked(front) || !IsWindowVisible(front).as_bool() {
+            return false;
+        }
         let mut class = [0u16; 64];
         let len = GetClassNameW(front, &mut class).max(0) as usize;
         // The shell's own windows cover the screen without any application being fullscreen.
@@ -176,6 +181,23 @@ pub fn fullscreen_app_in_front() -> bool {
             return false;
         }
         covers(window, info.rcMonitor)
+    }
+}
+
+/// True for DWM-cloaked windows (other virtual desktops, shell helpers that are
+/// "visible" to Win32 but not actually drawn on this desktop).
+fn window_cloaked(hwnd: HWND) -> bool {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    let mut cloaked = 0u32;
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
     }
 }
 

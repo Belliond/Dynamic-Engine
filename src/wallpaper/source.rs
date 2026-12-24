@@ -28,6 +28,12 @@ pub enum Frame {
         y: u32,
         width: u32,
         height: u32,
+        /// Full decoder texture size (may be padded past the visible picture).
+        tex_width: u32,
+        tex_height: u32,
+        /// Array slice usable as a video processor input view, when the decoder
+        /// texture layout allows a direct blit.
+        array_slice: Option<u32>,
     },
 }
 
@@ -74,7 +80,12 @@ impl Source {
         }
     }
 
-    pub fn is_static(&self) -> bool {
-        matches!(self, Source::Image(_))
+    /// When the next frame is due, or `None` when the source never animates.
+    pub fn next_due(&self) -> Option<std::time::Instant> {
+        match self {
+            Source::Image(_) => None,
+            Source::Gif(s) => s.next_due(),
+            Source::Video(s) => s.next_due(),
+        }
     }
 }

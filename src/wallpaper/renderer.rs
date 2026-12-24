@@ -35,6 +35,11 @@ pub enum FrameData<'a> {
         y: u32,
         width: u32,
         height: u32,
+        tex_width: u32,
+        tex_height: u32,
+        /// Array slice usable as a video processor input view, when the decoder
+        /// texture layout allows a direct blit (mip 0, in-range slice).
+        array_slice: Option<u32>,
     },
 }
 
@@ -93,6 +98,7 @@ pub fn layout(fit: Fit, client: (i32, i32), video: (i32, i32)) -> Blit {
 }
 
 /// Everything tied to one (frame size, frame format, screen size) combination.
+/// Used for CPU frames and for the GPU copy fallback.
 struct Stage {
     frame: (u32, u32),
     rgb: bool,
@@ -101,6 +107,38 @@ struct Stage {
     input_view: ID3D11VideoProcessorInputView,
     processor: ID3D11VideoProcessor,
     enumerator: ID3D11VideoProcessorEnumerator,
+    /// Last source/dest rects pushed to the processor, so identical frames skip
+    /// redundant driver calls.
+    last_src: Option<RECT>,
+    last_dst: Option<RECT>,
+}
+
+/// Video processor built for a decoder texture's own size, so decoded NV12
+/// surfaces are blitted straight into the back buffer with no intermediate copy.
+struct DirectStage {
+    tex: (u32, u32),
+    processor: ID3D11VideoProcessor,
+    enumerator: ID3D11VideoProcessorEnumerator,
+    last_src: Option<RECT>,
+    last_dst: Option<RECT>,
+}
+
+/// A decoded frame still in its decoder texture, waiting for the next draw().
+#[derive(Clone)]
+struct GpuSrc {
+    texture: ID3D11Texture2D,
+    slice: u32,
+    rect: D3D11_BOX,
+    offset: (u32, u32),
+    size: (u32, u32),
+    array_slice: Option<u32>,
+}
+
+/// Cached video processor output view for one swap chain back buffer.
+struct OutputView {
+    back: usize,
+    enumerator: usize,
+    view: ID3D11VideoProcessorOutputView,
 }
 
 pub struct Renderer {
@@ -112,6 +150,13 @@ pub struct Renderer {
     screen: (u32, u32),
     fit: Fit,
     stage: Option<Stage>,
+    direct: Option<DirectStage>,
+    gpu_src: Option<GpuSrc>,
+    /// The flip model rotates back buffers, so each buffer needs its own view.
+    output_views: Vec<OutputView>,
+    /// False after the driver rejected a direct decoder-texture blit; the copy
+    /// fallback is then used for the rest of this renderer's life.
+    direct_disabled: bool,
 }
 
 impl Renderer {
@@ -167,6 +212,10 @@ impl Renderer {
                 screen: (width, height),
                 fit: Fit::Fill,
                 stage: None,
+                direct: None,
+                gpu_src: None,
+                output_views: Vec::new(),
+                direct_disabled: false,
             })
         }
     }
@@ -182,6 +231,11 @@ impl Renderer {
     /// Drops the current frame; the next draw() paints the desktop black.
     pub fn clear(&mut self) {
         self.stage = None;
+        self.direct = None;
+        self.gpu_src = None;
+        self.output_views.clear();
+        // A new source gets a fresh chance at the direct path.
+        self.direct_disabled = false;
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -191,6 +245,11 @@ impl Renderer {
         }
         self.screen = (w, h);
         self.stage = None;
+        self.direct = None;
+        self.gpu_src = None;
+        self.output_views.clear();
+        // A new back buffer gets a fresh chance at the direct path.
+        self.direct_disabled = false;
         unsafe {
             if self.swap.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)).is_err() {
                 self.screen = (0, 0);
@@ -202,20 +261,57 @@ impl Renderer {
         self.screen
     }
 
-    /// Copies a decoded frame into the input texture, rebuilding the pipeline when
-    /// the frame size changes.
+    /// Uploads a decoded frame, rebuilding the pipeline when the frame size changes.
     pub fn upload(&mut self, frame: &FrameData) -> Result<()> {
+        if let FrameData::Gpu { texture, slice, x, y, width, height, tex_width, tex_height, array_slice } = frame {
+            let gpu = GpuSrc {
+                texture: (*texture).clone(),
+                slice: *slice,
+                rect: D3D11_BOX {
+                    left: *x,
+                    top: *y,
+                    front: 0,
+                    right: *x + *width,
+                    bottom: *y + *height,
+                    back: 1,
+                },
+                offset: (*x, *y),
+                size: (*width, *height),
+                array_slice: *array_slice,
+            };
+            if !self.direct_disabled {
+                if self.direct.as_ref().is_none_or(|d| d.tex != (*tex_width, *tex_height)) {
+                    self.direct = self.build_direct((*tex_width, *tex_height)).ok();
+                    self.output_views.clear();
+                }
+                if self.direct.is_some() && array_slice.is_some() {
+                    // Keep the decoder texture until draw() blits it, then release
+                    // it so the decoder can reuse the surface from its pool.
+                    self.gpu_src = Some(gpu);
+                    return Ok(());
+                }
+                if self.direct.is_none() {
+                    // Driver rejected a video processor for this texture size.
+                    self.direct_disabled = true;
+                }
+            }
+            // Fallback: copy into our own NV12 texture now, so the decoder
+            // surface is released immediately.
+            self.copy_gpu(&gpu)?;
+            return Ok(());
+        }
+        self.gpu_src = None;
         let (w, h) = match frame {
             FrameData::Rgba { width, height, .. } => (*width, *height),
             FrameData::Nv12 { width, height, .. } => (*width, *height),
-            FrameData::Gpu { width, height, .. } => (*width, *height),
+            FrameData::Gpu { .. } => unreachable!(),
         };
         // NV12 surfaces need even dimensions.
         let (w, h) = ((w & !1).max(2), (h & !1).max(2));
         let rgb = matches!(frame, FrameData::Rgba { .. });
-        let gpu = matches!(frame, FrameData::Gpu { .. });
-        if self.stage.as_ref().is_none_or(|s| s.frame != (w, h) || s.rgb != rgb || s.gpu != gpu) {
-            self.stage = Some(self.build_stage((w, h), rgb, gpu)?);
+        if self.stage.as_ref().is_none_or(|s| s.frame != (w, h) || s.rgb != rgb || s.gpu) {
+            self.stage = Some(self.build_stage((w, h), rgb, false)?);
+            self.output_views.clear();
         }
         let input = self.stage.as_ref().unwrap().input.clone();
         unsafe {
@@ -228,18 +324,6 @@ impl Renderer {
                     bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
                 }
                 self.ctx.UpdateSubresource(&input, 0, None, bgra.as_ptr() as *const _, (w * 4) as u32, 0);
-                return Ok(());
-            }
-            if let FrameData::Gpu { texture, slice, x, y, width, height } = frame {
-                let src = D3D11_BOX {
-                    left: *x,
-                    top: *y,
-                    front: 0,
-                    right: *x + *width,
-                    bottom: *y + *height,
-                    back: 1,
-                };
-                self.ctx.CopySubresourceRegion(&input, 0, 0, 0, 0, *texture, *slice, Some(&src));
                 return Ok(());
             }
             let FrameData::Nv12 { y, uv, y_stride, uv_stride, .. } = frame else {
@@ -265,6 +349,55 @@ impl Renderer {
             self.ctx.Unmap(&input, 0);
         }
         Ok(())
+    }
+
+    /// Copy-path fallback for GPU frames: copies the visible crop into our own
+    /// NV12 texture and rebuilds the generic stage when needed.
+    fn copy_gpu(&mut self, gpu: &GpuSrc) -> Result<()> {
+        let (w, h) = ((gpu.size.0 & !1).max(2), (gpu.size.1 & !1).max(2));
+        if self.stage.as_ref().is_none_or(|s| s.frame != (w, h) || s.rgb || !s.gpu) {
+            self.stage = Some(self.build_stage((w, h), false, true)?);
+            self.output_views.clear();
+        }
+        let input = self.stage.as_ref().unwrap().input.clone();
+        unsafe {
+            self.ctx.CopySubresourceRegion(&input, 0, 0, 0, 0, &gpu.texture, gpu.slice, Some(&gpu.rect));
+        }
+        Ok(())
+    }
+
+    /// Builds a video processor sized for the decoder texture itself.
+    fn build_direct(&self, tex: (u32, u32)) -> Result<DirectStage> {
+        let (tw, th) = tex;
+        let (sw, sh) = self.screen;
+        unsafe {
+            let num = 30;
+            let rate = DXGI_RATIONAL { Numerator: num, Denominator: 1 };
+            let enumerator = self.video.CreateVideoProcessorEnumerator(&D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputFrameRate: rate,
+                InputWidth: tw,
+                InputHeight: th,
+                OutputFrameRate: rate,
+                OutputWidth: sw,
+                OutputHeight: sh,
+                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+            }).map_err(|e| anyhow!("direct enumerator: {e}"))?;
+            let processor = self.video.CreateVideoProcessor(&enumerator, 0).map_err(|e| anyhow!("direct processor: {e}"))?;
+            let stream_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 1 << 4 };
+            self.vctx.VideoProcessorSetStreamColorSpace(&processor, 0, &stream_cs);
+            let output_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
+            self.vctx.VideoProcessorSetOutputColorSpace(&processor, &output_cs);
+            let black = D3D11_VIDEO_COLOR {
+                Anonymous: D3D11_VIDEO_COLOR_0 {
+                    RGBA: D3D11_VIDEO_COLOR_RGBA { R: 0.0, G: 0.0, B: 0.0, A: 1.0 },
+                },
+            };
+            self.vctx.VideoProcessorSetOutputBackgroundColor(&processor, false, &black);
+            self.vctx.VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+            self.vctx.VideoProcessorSetOutputTargetRect(&processor, false, None);
+            Ok(DirectStage { tex, processor, enumerator, last_src: None, last_dst: None })
+        }
     }
 
     fn build_stage(&self, frame: (u32, u32), rgb: bool, gpu: bool) -> Result<Stage> {
@@ -317,15 +450,106 @@ impl Renderer {
             };
             self.vctx.VideoProcessorSetOutputBackgroundColor(&processor, false, &black);
             self.vctx.VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+            self.vctx.VideoProcessorSetOutputTargetRect(&processor, false, None);
 
-            Ok(Stage { frame, rgb, gpu, input, input_view, processor, enumerator })
+            Ok(Stage {
+                frame,
+                rgb,
+                gpu,
+                input,
+                input_view,
+                processor,
+                enumerator,
+                last_src: None,
+                last_dst: None,
+            })
         }
     }
 
     /// Blits the current frame into the window and presents it.
     pub fn draw(&mut self) -> Result<()> {
+        let Some(gpu) = self.gpu_src.take() else {
+            // Direct video: a redraw without a new frame (fit change, fullscreen
+            // return) has nothing to blit. Keep the frame already on screen
+            // instead of clearing the back buffer to black for one tick.
+            if self.direct.is_some() && self.stage.is_none() {
+                return Ok(());
+            }
+            return self.draw_stage();
+        };
+        if !self.direct_disabled && self.direct.is_some() && gpu.array_slice.is_some() {
+            if self.blit_direct(&gpu).is_ok() {
+                return Ok(());
+            }
+            // Driver rejected the decoder texture as a video processor input:
+            // fall back to copying it into our own texture.
+            self.direct_disabled = true;
+            self.direct = None;
+        }
+        self.copy_gpu(&gpu)?;
+        self.draw_stage()
+    }
+
+    /// Direct blit: decoder texture -> video processor -> back buffer, no copy.
+    fn blit_direct(&mut self, gpu: &GpuSrc) -> Result<()> {
+        let slice = gpu.array_slice.ok_or_else(|| anyhow!("no direct input slice"))?;
+        let (processor, enumerator) = {
+            let direct = self.direct.as_ref().unwrap();
+            (direct.processor.clone(), direct.enumerator.clone())
+        };
         unsafe {
-            let Some(stage) = &self.stage else {
+            let input_view = self.direct_input_view(&gpu.texture, slice, &enumerator)?;
+            let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
+            let output_view = self.output_view_for(&back, &enumerator)?;
+            let blit = layout(
+                self.fit,
+                (self.screen.0 as i32, self.screen.1 as i32),
+                (gpu.size.0 as i32, gpu.size.1 as i32),
+            );
+            // Source rect is in the decoder texture's coordinates: the fit crop
+            // inside the visible picture, shifted by the display aperture origin.
+            let src = RECT {
+                left: gpu.offset.0 as i32 + blit.src.x,
+                top: gpu.offset.1 as i32 + blit.src.y,
+                right: gpu.offset.0 as i32 + blit.src.x + blit.src.w,
+                bottom: gpu.offset.1 as i32 + blit.src.y + blit.src.h,
+            };
+            let dst = to_rect(blit.dst);
+            {
+                let direct = self.direct.as_mut().unwrap();
+                if direct.last_src != Some(src) {
+                    self.vctx.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src));
+                    direct.last_src = Some(src);
+                }
+                if direct.last_dst != Some(dst) {
+                    self.vctx.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst));
+                    direct.last_dst = Some(dst);
+                }
+            }
+            let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: true.into(),
+                OutputIndex: 0,
+                InputFrameOrField: 0,
+                pInputSurface: ManuallyDrop::new(Some(input_view)),
+                ..Default::default()
+            };
+            let result = self.vctx.VideoProcessorBlt(
+                &processor,
+                &output_view,
+                0,
+                std::slice::from_ref(&stream),
+            );
+            ManuallyDrop::drop(&mut stream.pInputSurface);
+            result?;
+            let _ = self.swap.Present(1, DXGI_PRESENT(0));
+        }
+        Ok(())
+    }
+
+    /// Generic path: our own input texture (CPU frames or GPU copy fallback).
+    fn draw_stage(&mut self) -> Result<()> {
+        unsafe {
+            let Some(stage) = self.stage.as_ref() else {
                 let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
                 let mut rtv = None;
                 self.device.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
@@ -335,45 +559,116 @@ impl Renderer {
                 self.swap.Present(1, DXGI_PRESENT(0)).ok()?;
                 return Ok(());
             };
-            let blit = layout(self.fit, (self.screen.0 as i32, self.screen.1 as i32), (stage.frame.0 as i32, stage.frame.1 as i32));
+            let (processor, enumerator, input_view, frame) = (
+                stage.processor.clone(),
+                stage.enumerator.clone(),
+                stage.input_view.clone(),
+                stage.frame,
+            );
+            let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
+            let output_view = self.output_view_for(&back, &enumerator)?;
+            let blit = layout(
+                self.fit,
+                (self.screen.0 as i32, self.screen.1 as i32),
+                (frame.0 as i32, frame.1 as i32),
+            );
             let src = to_rect(blit.src);
             let dst = to_rect(blit.dst);
-            self.vctx.VideoProcessorSetStreamSourceRect(&stage.processor, 0, true, Some(&src));
-            self.vctx.VideoProcessorSetStreamDestRect(&stage.processor, 0, true, Some(&dst));
-            self.vctx.VideoProcessorSetOutputTargetRect(&stage.processor, false, None);
+            {
+                let stage = self.stage.as_mut().unwrap();
+                // Only touch the processor's stream rects when they actually change.
+                if stage.last_src != Some(src) {
+                    self.vctx.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src));
+                    stage.last_src = Some(src);
+                }
+                if stage.last_dst != Some(dst) {
+                    self.vctx.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst));
+                    stage.last_dst = Some(dst);
+                }
+            }
             let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
                 OutputIndex: 0,
                 InputFrameOrField: 0,
-                pInputSurface: ManuallyDrop::new(Some(stage.input_view.clone())),
+                pInputSurface: ManuallyDrop::new(Some(input_view)),
                 ..Default::default()
             };
-            let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
-            let mut output_view = None;
+            let result = self.vctx.VideoProcessorBlt(
+                &processor,
+                &output_view,
+                0,
+                std::slice::from_ref(&stream),
+            );
+            ManuallyDrop::drop(&mut stream.pInputSurface);
+            result?;
+            let _ = self.swap.Present(1, DXGI_PRESENT(0));
+        }
+        Ok(())
+    }
+
+    /// Input view on a decoder texture/slice. Created per frame so the view never
+    /// keeps a decoder pool texture alive.
+    fn direct_input_view(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        slice: u32,
+        enumerator: &ID3D11VideoProcessorEnumerator,
+    ) -> Result<ID3D11VideoProcessorInputView> {
+        unsafe {
+            let mut view = None;
+            self.video.CreateVideoProcessorInputView(
+                texture,
+                enumerator,
+                &D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                    FourCC: 0,
+                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: slice },
+                    },
+                },
+                Some(&mut view),
+            )?;
+            view.ok_or_else(|| anyhow!("no direct input view"))
+        }
+    }
+
+    /// Output view for the current back buffer, cached per buffer. The flip model
+    /// rotates between back buffers, so both need their own cached view.
+    fn output_view_for(
+        &mut self,
+        back: &ID3D11Texture2D,
+        enumerator: &ID3D11VideoProcessorEnumerator,
+    ) -> Result<ID3D11VideoProcessorOutputView> {
+        let back_ptr = back.as_raw() as usize;
+        let enum_ptr = enumerator.as_raw() as usize;
+        if let Some(v) = self
+            .output_views
+            .iter()
+            .find(|v| v.back == back_ptr && v.enumerator == enum_ptr)
+        {
+            return Ok(v.view.clone());
+        }
+        unsafe {
+            let mut view = None;
             self.video.CreateVideoProcessorOutputView(
-                &back,
-                &stage.enumerator,
+                back,
+                enumerator,
                 &D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                     ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
                     Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
                         Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
                     },
                 },
-                Some(&mut output_view),
+                Some(&mut view),
             )?;
-            let output_view = output_view.ok_or_else(|| anyhow!("no video processor output view"))?;
-            // ManuallyDrop keeps the C struct plain; release our clone after the blit.
-            let blit = self.vctx.VideoProcessorBlt(
-                &stage.processor,
-                &output_view,
-                0,
-                std::slice::from_ref(&stream),
-            );
-            ManuallyDrop::drop(&mut stream.pInputSurface);
-            blit?;
-            let _ = self.swap.Present(1, DXGI_PRESENT(0));
+            let view = view.ok_or_else(|| anyhow!("no video processor output view"))?;
+            self.output_views.push(OutputView {
+                back: back_ptr,
+                enumerator: enum_ptr,
+                view: view.clone(),
+            });
+            Ok(view)
         }
-        Ok(())
     }
 }
 

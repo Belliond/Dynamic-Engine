@@ -168,8 +168,7 @@ impl Engine {
     }
 
     fn ensure_window(&mut self) {
-        let alive = self.hwnd.is_some_and(|h| unsafe { IsWindow(Some(h)).as_bool() });
-        if alive {
+        if self.hwnd.is_some() {
             return;
         }
         // (Re)create window, renderer and attach to the shell.
@@ -234,6 +233,14 @@ impl Engine {
             return;
         }
         self.last_heartbeat = Instant::now();
+        // One liveness probe per second: our own window can die with Explorer, and
+        // probing every tick is a syscall per loop iteration for nothing.
+        if let Some(h) = self.hwnd {
+            if !unsafe { IsWindow(Some(h)).as_bool() } {
+                self.hwnd = None;
+                self.attached = None;
+            }
+        }
         if let Some(a) = self.attached {
             if !desktop::host_alive(a.hwnd) {
                 // Explorer restarted: our child died with its parent, so drop the handle
@@ -308,7 +315,10 @@ impl Engine {
         let mut uploaded = false;
         let mut upload_recovered = false;
         if let (Some(renderer), Some(src)) = (self.renderer.as_mut(), self.source.as_mut()) {
-            while let Some(frame) = src.update() {
+            // At most one decoded frame per tick: a decoder texture may be reused
+            // by the decoder as soon as the next sample is read, so it has to be
+            // blitted before we ask for another one.
+            if let Some(frame) = src.update() {
                 let result = match &frame {
                     Frame::Rgba { data, width, height } => renderer.upload(&FrameData::Rgba {
                         data,
@@ -323,25 +333,28 @@ impl Engine {
                         y_stride: *y_stride,
                         uv_stride: *uv_stride,
                     }),
-                    Frame::Gpu { texture, slice, x, y, width, height } => renderer.upload(&FrameData::Gpu {
+                    Frame::Gpu { texture, slice, x, y, width, height, tex_width, tex_height, array_slice } => renderer.upload(&FrameData::Gpu {
                         texture,
                         slice: *slice,
                         x: *x,
                         y: *y,
                         width: *width,
                         height: *height,
+                        tex_width: *tex_width,
+                        tex_height: *tex_height,
+                        array_slice: *array_slice,
                     }),
                 };
                 if let Err(e) = result {
                     eprintln!("upload: {e}");
                     self.last_error = Some(format!("upload: {e}"));
                     self.refresh_status();
-                    break;
+                } else {
+                    if self.last_error.as_deref().is_some_and(|e| e.starts_with("upload:")) {
+                        upload_recovered = true;
+                    }
+                    uploaded = true;
                 }
-                if self.last_error.as_deref().is_some_and(|e| e.starts_with("upload:")) {
-                    upload_recovered = true;
-                }
-                uploaded = true;
             }
         }
         if upload_recovered {
@@ -451,12 +464,16 @@ fn engine_main(rx: Receiver<EngineCommand>, settings: Settings, status: Arc<Mute
         }
         engine.tick();
 
-        // Sleep less when animating, more when idle/paused to keep wakeups low.
-        let animating = !engine.paused
-            && !engine.fullscreen
-            && engine.source.as_ref().is_some_and(|s| !s.is_static());
-        let sleep_ms = if animating { 4 } else { 16 };
-        std::thread::sleep(Duration::from_millis(sleep_ms));
+        // Wake up when the next frame is due instead of polling every few ms. The
+        // cap keeps pause/fit/wallpaper commands responsive without costing frames.
+        let sleep_for = match engine.source.as_ref() {
+            Some(src) if !engine.paused && !engine.fullscreen => match src.next_due() {
+                Some(due) => due.saturating_duration_since(Instant::now()),
+                None => Duration::from_millis(50),
+            },
+            _ => Duration::from_millis(50),
+        };
+        std::thread::sleep(sleep_for.min(Duration::from_millis(50)));
     }
 
     // Shutdown: destroy our window cleanly.

@@ -158,6 +158,10 @@ impl GifSource {
         self.next_due = Instant::now() + Duration::from_millis(delay_ms.max(20));
     }
 
+    pub fn next_due(&self) -> Option<Instant> {
+        Some(self.next_due)
+    }
+
     pub fn update(&mut self) -> Option<Frame> {
         if Instant::now() < self.next_due {
             return None;
@@ -166,7 +170,14 @@ impl GifSource {
             Some(i) => i,
             None => {
                 self.restart();
-                self.read_one()?
+                match self.read_one() {
+                    Some(i) => i,
+                    None => {
+                        // Corrupt or empty GIF: retry at a slow pace instead of spinning.
+                        self.next_due = Instant::now() + Duration::from_millis(500);
+                        return None;
+                    }
+                }
             }
         };
         self.apply(info);

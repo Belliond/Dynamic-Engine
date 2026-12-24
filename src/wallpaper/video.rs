@@ -87,6 +87,10 @@ pub struct VideoSource {
     last_due: Option<Instant>,
     pending: Option<(Frame, Instant)>,
     visible: Option<(u32, u32)>,
+    /// Display aperture from the current media type. The media type only changes on a
+    /// format switch, so it is fetched once instead of on every decoded frame.
+    aperture_known: bool,
+    aperture: Option<(u32, u32, u32, u32)>,
 }
 
 unsafe fn set_output(reader: &IMFSourceReader, subtype: &GUID) -> Result<()> {
@@ -126,6 +130,11 @@ impl VideoSource {
             let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attrs)
                 .map_err(|e| anyhow!("cannot open video (codec missing or unsupported file): {e}"))?;
 
+            // Wallpaper video has no audio: only select the video stream so MF does
+            // not set up an audio decoder/resampler that is never read.
+            let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
+            let _ = reader.SetStreamSelection(STREAM, true);
+
             let rgb = match set_output(&reader, &MFVideoFormat_NV12) {
                 Ok(()) => false,
                 Err(_) => {
@@ -151,6 +160,9 @@ impl VideoSource {
             } else {
                 Duration::from_secs_f64(1.0 / 30.0)
             };
+            // No wallpaper needs more than 250 fps; this caps bogus metadata that
+            // would otherwise decode frames nonstop.
+            let interval = interval.max(Duration::from_millis(4));
 
             Ok(Self {
                 reader,
@@ -165,13 +177,15 @@ impl VideoSource {
                 last_due: None,
                 pending: None,
                 visible: None,
+                aperture_known: false,
+                aperture: None,
             })
         }
     }
 
     /// A hardware-decoded sample keeps its picture in a D3D11 NV12 texture; hand that
     /// texture straight to the renderer instead of copying it through the CPU.
-    unsafe fn gpu_frame(&self, sample: &IMFSample) -> Result<Option<Frame>> {
+    unsafe fn gpu_frame(&mut self, sample: &IMFSample) -> Result<Option<Frame>> {
         use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
         let Ok(buffer) = sample.GetBufferByIndex(0) else {
             return Ok(None);
@@ -188,8 +202,15 @@ impl VideoSource {
         let texture = ID3D11Texture2D::from_raw(raw);
         let mut desc = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC::default();
         texture.GetDesc(&mut desc);
-        let mt = self.reader.GetCurrentMediaType(STREAM)?;
-        let (x, y, width, height) = match display_aperture(&mt) {
+        if !self.aperture_known {
+            self.aperture_known = true;
+            self.aperture = self
+                .reader
+                .GetCurrentMediaType(STREAM)
+                .ok()
+                .and_then(|mt| display_aperture(&mt));
+        }
+        let (x, y, width, height) = match self.aperture {
             Some(a) => a,
             None => (0, 0, desc.Width.min(self.width), desc.Height.min(self.height)),
         };
@@ -199,7 +220,23 @@ impl VideoSource {
         if width < 2 || height < 2 {
             return Ok(None);
         }
-        Ok(Some(Frame::Gpu { texture, slice, x, y, width, height }))
+        // A video processor input view can address one array slice of an NV12
+        // decoder texture directly, but only when it has a single mip level.
+        let array_slice = (desc.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12
+            && desc.MipLevels == 1
+            && slice < desc.ArraySize)
+            .then_some(slice);
+        Ok(Some(Frame::Gpu {
+            texture,
+            slice,
+            x,
+            y,
+            width,
+            height,
+            tex_width: desc.Width,
+            tex_height: desc.Height,
+            array_slice,
+        }))
     }
 
     unsafe fn extract_nv12(&self, buf: &IMFMediaBuffer) -> Result<Frame> {
@@ -322,6 +359,7 @@ impl VideoSource {
                     return Ok(None);
                 }
                 if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+                    self.aperture_known = false;
                     if let Ok(mt) = self.reader.GetCurrentMediaType(STREAM) {
                         if let Ok(size) = mt.GetUINT64(&MF_MT_FRAME_SIZE) {
                             let w = (size >> 32) as u32;
@@ -361,6 +399,19 @@ impl VideoSource {
         }
     }
 
+    /// When the next frame is due. The engine sleeps until then instead of polling
+    /// the decoder. While no frame is pending, aim one interval after the last
+    /// presented frame, slightly early so decoding finishes before the deadline.
+    pub fn next_due(&self) -> Option<Instant> {
+        if let Some((_, due)) = &self.pending {
+            return Some(*due);
+        }
+        match self.last_due {
+            Some(last) => Some(last + self.interval.saturating_sub(Duration::from_millis(2))),
+            None => Some(Instant::now() + self.interval),
+        }
+    }
+
     pub fn update(&mut self) -> Option<Frame> {
         if let Some((frame, due)) = self.pending.take() {
             if Instant::now() >= due {
@@ -394,7 +445,12 @@ impl VideoSource {
                     None
                 }
             }
-            _ => None,
+            _ => {
+                // No frame available (stall or bad sample): wait one interval before
+                // asking again so a stuck reader cannot spin the engine thread.
+                self.last_due = Some(Instant::now());
+                None
+            }
         }
     }
 }
