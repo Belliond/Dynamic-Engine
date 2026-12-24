@@ -1,48 +1,72 @@
 import "../assets/fonts/Quicksand-Bold.ttf";
 
-// Mond-style desktop clock. Size is mirrored in src/clock.rs (WIDTH / HEIGHT).
-// The black background is keyed out with LWA_COLORKEY so only the text shows.
-export component ClockWindow inherits Window {
-    in-out property <string> day: "";
-    in-out property <string> date-text: "";
-    in-out property <string> time-text: "";
-    in-out property <string> day-font: "Quicksand";
+// Mond-style clock content, shared by the desktop window and the settings preview.
+// Base size is mirrored in src/clock.rs (WIDTH / HEIGHT).
+export component ClockView inherits Rectangle {
+    in property <string> day: "";
+    in property <string> date-text: "";
+    in property <string> time-text: "";
+    in property <string> day-font: "Quicksand";
+    in property <float> scale: 1.0;
 
-    width: 1100px;
-    height: 310px;
-    background: #000000;
-    no-frame: true;
-    default-font-family: "Quicksand";
+    width: 1100px * root.scale;
+    height: 310px * root.scale;
+    background: transparent;
 
     VerticalLayout {
         alignment: center;
-        spacing: 2px;
+        spacing: 2px * root.scale;
         Text {
             text: root.day;
             color: #f5f5f5;
             font-family: root.day-font;
-            font-size: 110px;
+            font-size: 110px * root.scale;
             font-weight: 700;
-            letter-spacing: 8px;
+            letter-spacing: 8px * root.scale;
             horizontal-alignment: center;
         }
         Text {
             text: root.date-text;
             color: #f5f5f5;
             font-family: "Quicksand";
-            font-size: 30px;
+            font-size: 30px * root.scale;
             font-weight: 700;
-            letter-spacing: 2px;
+            letter-spacing: 2px * root.scale;
             horizontal-alignment: center;
         }
         Text {
             text: root.time-text;
             color: #f5f5f5;
             font-family: "Quicksand";
-            font-size: 36px;
+            font-size: 36px * root.scale;
             font-weight: 700;
-            letter-spacing: 2px;
+            letter-spacing: 2px * root.scale;
             horizontal-alignment: center;
         }
+    }
+}
+
+// The black background is keyed out with LWA_COLORKEY so only the text shows.
+export component ClockWindow inherits Window {
+    in-out property <string> day: "";
+    in-out property <string> date-text: "";
+    in-out property <string> time-text: "";
+    in-out property <string> day-font: "Quicksand";
+    in-out property <float> scale: 1.0;
+
+    width: 1100px * root.scale;
+    height: 310px * root.scale;
+    background: #000000;
+    no-frame: true;
+    default-font-family: "Quicksand";
+
+    ClockView {
+        day: root.day;
+        date-text: root.date-text;
+        time-text: root.time-text;
+        day-font: root.day-font;
+        scale: root.scale;
+        x: 0;
+        y: 0;
     }
 }

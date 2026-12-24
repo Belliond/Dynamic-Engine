@@ -22,17 +22,8 @@ pub enum TaskbarMode {
     Acrylic,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ClockPosition {
-    Top,
-    Center,
-    Bottom,
-}
-
-impl ClockPosition {
-    pub const ALL: [ClockPosition; 3] = [ClockPosition::Top, ClockPosition::Center, ClockPosition::Bottom];
-}
+pub const CLOCK_SCALE_MIN: i32 = 50;
+pub const CLOCK_SCALE_MAX: i32 = 200;
 
 pub const CLOCK_DATE_FORMATS: [&str; 4] = [
     "%d %b %Y",
@@ -52,9 +43,11 @@ pub struct Settings {
     pub autostart: bool,
     pub taskbar: TaskbarMode,
     pub clock_enabled: bool,
-    pub clock_position: ClockPosition,
-    pub clock_margin_x: i32,
-    pub clock_margin_y: i32,
+    /// Offset of the clock center from the primary work-area center, in physical pixels.
+    pub clock_x: i32,
+    pub clock_y: i32,
+    /// Size percentage of the widget (100 = base size).
+    pub clock_scale: i32,
     pub clock_24h: bool,
     pub clock_date_format: String,
 }
@@ -71,9 +64,9 @@ impl Default for Settings {
             autostart: false,
             taskbar: TaskbarMode::Off,
             clock_enabled: true,
-            clock_position: ClockPosition::Center,
-            clock_margin_x: 0,
-            clock_margin_y: 0,
+            clock_x: 0,
+            clock_y: 0,
+            clock_scale: 100,
             clock_24h: true,
             clock_date_format: CLOCK_DATE_FORMATS[0].to_string(),
         }
@@ -148,8 +141,9 @@ mod tests {
         s.fit = Fit::Fit;
         s.island_enabled = false;
         s.taskbar = TaskbarMode::Acrylic;
-        s.clock_position = ClockPosition::Bottom;
-        s.clock_margin_x = 40;
+        s.clock_x = -40;
+        s.clock_y = 25;
+        s.clock_scale = 150;
         s.clock_date_format = "%d %B, %Y".to_string();
         s.save_to(&path).unwrap();
         let loaded = Settings::load_from(&path);

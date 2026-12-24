@@ -1,4 +1,5 @@
-import { CheckBox, ScrollView, SpinBox } from "std-widgets.slint";
+import { CheckBox, ScrollView, Slider } from "std-widgets.slint";
+import { ClockView } from "clock.slint";
 
 export struct WallpaperRow {
     path: string,
@@ -42,7 +43,7 @@ component PillButton inherits Rectangle {
 export component LibraryWindow inherits Window {
     title: "Dynamic Engine";
     width: 880px;
-    height: 740px;
+    height: 800px;
     background: #0f1115;
     default-font-family: "Segoe UI";
     default-font-size: 14px;
@@ -58,13 +59,31 @@ export component LibraryWindow inherits Window {
     in-out property <bool> island-enabled: true;
     in-out property <bool> autostart: false;
     in-out property <bool> clock-enabled: true;
-    in-out property <int> clock-position-index: 1;
-    in-out property <[string]> clock-position-labels: ["Top", "Center", "Bottom"];
-    in-out property <int> clock-margin-x: 0;
-    in-out property <int> clock-margin-y: 0;
+    in-out property <float> clock-x: 0;
+    in-out property <float> clock-y: 0;
+    in-out property <float> clock-scale: 100;
+    in-out property <float> work-width: 1920;
+    in-out property <float> work-height: 1080;
+    in-out property <float> dpi-scale: 1.0;
+    in-out property <string> clock-day: "THURSDAY";
+    in-out property <string> clock-date: "24 DEC 2026";
+    in-out property <string> clock-time: "- 20:55 -";
+    in-out property <string> clock-day-font: "Quicksand";
     in-out property <bool> clock-24h: true;
     in-out property <int> clock-dateformat-index: 0;
     in-out property <[string]> clock-dateformat-labels: ["01 SEP 2026", "27 JANUARY 2025", "27 JANUARY, 2025", "27 JANUARY, 2025."];
+
+    // Preview mapping: physical work-area pixels -> pixels of the 320x180 preview box.
+    property <float> preview-fit: min(320 / root.work-width, 180 / root.work-height);
+    property <length> preview-w: 1px * (root.work-width * root.preview-fit);
+    property <length> preview-h: 1px * (root.work-height * root.preview-fit);
+    property <float> preview-clock-scale: (root.clock-scale / 100) * root.dpi-scale * root.preview-fit;
+    property <float> clock-limit-x: max(0, root.work-width / 2 - 550 * (root.clock-scale / 100) * root.dpi-scale);
+    property <float> clock-limit-y: max(0, root.work-height / 2 - 155 * (root.clock-scale / 100) * root.dpi-scale);
+    property <float> clock-effective-x: clamp(root.clock-x, -root.clock-limit-x, root.clock-limit-x);
+    property <float> clock-effective-y: clamp(root.clock-y, -root.clock-limit-y, root.clock-limit-y);
+    property <float> drag-start-x: 0;
+    property <float> drag-start-y: 0;
 
     callback add-clicked();
     callback select(string);
@@ -74,9 +93,8 @@ export component LibraryWindow inherits Window {
     callback island-toggled(bool);
     callback autostart-toggled(bool);
     callback clock-toggled(bool);
-    callback clock-position-changed(int);
-    callback clock-margin-x-changed(int);
-    callback clock-margin-y-changed(int);
+    callback clock-moved(float, float);
+    callback clock-scale-changed(float);
     callback clock-24h-toggled(bool);
     callback clock-dateformat-changed(int);
 
@@ -190,59 +208,108 @@ export component LibraryWindow inherits Window {
 
         // Desktop clock
         Rectangle {
-            height: 122px;
+            height: 210px;
             border-radius: 12px;
             background: #161a21;
             border-width: 1px;
             border-color: #232936;
-            VerticalLayout {
+            HorizontalLayout {
                 padding: 14px;
-                spacing: 10px;
-                HorizontalLayout {
-                    spacing: 10px;
-                    Text { text: "Desktop clock"; color: #cbd5e1; font-size: 13px; font-weight: 600; vertical-alignment: center; width: 108px; }
-                    for label[idx] in root.clock-position-labels : PillButton {
-                        label: label;
-                        accent: idx == root.clock-position-index;
-                        height: 30px;
-                        horizontal-stretch: 1.0;
-                        clicked => { root.clock-position-index = idx; root.clock-position-changed(idx); }
-                    }
-                    PillButton {
-                        label: root.clock-dateformat-labels[root.clock-dateformat-index];
-                        width: 190px;
-                        height: 30px;
-                        clicked => {
-                            root.clock-dateformat-index = root.clock-dateformat-index + 1;
-                            if root.clock-dateformat-index >= root.clock-dateformat-labels.length {
-                                root.clock-dateformat-index = 0;
+                spacing: 14px;
+                alignment: center;
+
+                // Live mini-desktop preview; drag the clock to place it.
+                Rectangle {
+                    width: 320px;
+                    height: 180px;
+                    border-radius: 10px;
+                    background: #0b0e14;
+                    border-width: 1px;
+                    border-color: #2a3140;
+                    clip: true;
+
+                    Rectangle {
+                        x: (parent.width - root.preview-w) / 2;
+                        y: (parent.height - root.preview-h) / 2;
+                        width: root.preview-w;
+                        height: root.preview-h;
+                        background: @linear-gradient(135deg, #25304f 0%, #3b4a72 50%, #151d32 100%);
+
+                        Rectangle {
+                            y: parent.height - 7px;
+                            width: parent.width;
+                            height: 7px;
+                            background: #0f172acc;
+                        }
+                        ClockView {
+                            x: parent.width / 2 + root.clock-effective-x * root.preview-fit * 1px - (1100px * root.preview-clock-scale) / 2;
+                            y: parent.height / 2 + root.clock-effective-y * root.preview-fit * 1px - (310px * root.preview-clock-scale) / 2;
+                            scale: root.preview-clock-scale;
+                            day: root.clock-day;
+                            date-text: root.clock-date;
+                            time-text: root.clock-time;
+                            day-font: root.clock-day-font;
+                        }
+                        ta := TouchArea {
+                            pointer-event(e) => {
+                                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                                    root.drag-start-x = root.clock-effective-x;
+                                    root.drag-start-y = root.clock-effective-y;
+                                }
                             }
-                            root.clock-dateformat-changed(root.clock-dateformat-index);
+                            moved => {
+                                if (self.pressed) {
+                                    root.clock-x = clamp(root.drag-start-x + (self.mouse-x - self.pressed-x) / 1px / root.preview-fit, -root.clock-limit-x, root.clock-limit-x);
+                                    root.clock-y = clamp(root.drag-start-y + (self.mouse-y - self.pressed-y) / 1px / root.preview-fit, -root.clock-limit-y, root.clock-limit-y);
+                                    root.clock-moved(root.clock-x, root.clock-y);
+                                }
+                            }
                         }
                     }
                 }
-                HorizontalLayout {
-                    spacing: 16px;
-                    CheckBox { text: "Show clock"; checked <=> root.clock-enabled; toggled => { root.clock-toggled(root.clock-enabled); } }
-                    CheckBox { text: "24-hour"; checked <=> root.clock-24h; toggled => { root.clock-24h-toggled(root.clock-24h); } }
-                    Text { text: "Offset X"; color: #8b93a1; font-size: 12px; vertical-alignment: center; }
-                    SpinBox {
-                        width: 118px;
-                        value: root.clock-margin-x;
-                        minimum: -800;
-                        maximum: 800;
-                        step-size: 5;
-                        edited(v) => { root.clock-margin-x = v; root.clock-margin-x-changed(v); }
+
+                VerticalLayout {
+                    horizontal-stretch: 1.0;
+                    alignment: center;
+                    spacing: 10px;
+                    Text { text: "Desktop clock"; color: #cbd5e1; font-size: 13px; font-weight: 600; }
+                    HorizontalLayout {
+                        spacing: 14px;
+                        CheckBox { text: "Show clock"; checked <=> root.clock-enabled; toggled => { root.clock-toggled(root.clock-enabled); } }
+                        CheckBox { text: "24-hour"; checked <=> root.clock-24h; toggled => { root.clock-24h-toggled(root.clock-24h); } }
                     }
-                    Text { text: "Y"; color: #8b93a1; font-size: 12px; vertical-alignment: center; }
-                    SpinBox {
-                        width: 118px;
-                        value: root.clock-margin-y;
-                        minimum: -500;
-                        maximum: 500;
-                        step-size: 5;
-                        edited(v) => { root.clock-margin-y = v; root.clock-margin-y-changed(v); }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { text: "Date"; color: #8b93a1; font-size: 12px; vertical-alignment: center; width: 34px; }
+                        PillButton {
+                            label: root.clock-dateformat-labels[root.clock-dateformat-index];
+                            height: 30px;
+                            horizontal-stretch: 1.0;
+                            clicked => {
+                                root.clock-dateformat-index = root.clock-dateformat-index + 1;
+                                if root.clock-dateformat-index >= root.clock-dateformat-labels.length {
+                                    root.clock-dateformat-index = 0;
+                                }
+                                root.clock-dateformat-changed(root.clock-dateformat-index);
+                            }
+                        }
                     }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { text: "Size"; color: #8b93a1; font-size: 12px; vertical-alignment: center; width: 34px; }
+                        Slider {
+                            minimum: 50;
+                            maximum: 200;
+                            step: 5;
+                            value: root.clock-scale;
+                            changed(v) => {
+                                root.clock-scale = v;
+                                root.clock-scale-changed(v);
+                            }
+                        }
+                        Text { text: "\{round(root.clock-scale)}%"; color: #cbd5e1; font-size: 12px; font-weight: 600; vertical-alignment: center; horizontal-alignment: right; width: 42px; }
+                    }
+                    Text { text: "Drag the clock in the preview to move it on your desktop"; color: #6b7280; font-size: 11px; }
                 }
             }
         }

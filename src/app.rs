@@ -1,7 +1,7 @@
 //! Shared application state. Lives on the main thread's event loop, but the tray
 //! thread and the OLE drop target also mutate it, so everything is behind mutexes.
 
-use crate::config::{ClockPosition, Fit, Settings};
+use crate::config::{Fit, Settings};
 use crate::wallpaper::{EngineCommand, EngineHandle};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -161,21 +161,16 @@ impl AppCore {
         Self::save_locked(&s);
     }
 
-    pub fn set_clock_position(&self, position: ClockPosition) {
+    pub fn set_clock_position(&self, x: i32, y: i32) {
         let mut s = self.settings.lock().unwrap();
-        s.clock_position = position;
+        s.clock_x = x;
+        s.clock_y = y;
         Self::save_locked(&s);
     }
 
-    pub fn set_clock_margin_x(&self, value: i32) {
+    pub fn set_clock_scale(&self, value: i32) {
         let mut s = self.settings.lock().unwrap();
-        s.clock_margin_x = value;
-        Self::save_locked(&s);
-    }
-
-    pub fn set_clock_margin_y(&self, value: i32) {
-        let mut s = self.settings.lock().unwrap();
-        s.clock_margin_y = value;
+        s.clock_scale = value.clamp(crate::config::CLOCK_SCALE_MIN, crate::config::CLOCK_SCALE_MAX);
         Self::save_locked(&s);
     }
 

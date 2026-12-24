@@ -4,13 +4,13 @@
 //! black window background is keyed out with a layered-window color key.
 
 use crate::app::AppCore;
-use crate::config::{ClockPosition, CLOCK_DATE_FORMATS};
+use crate::config::{CLOCK_DATE_FORMATS, CLOCK_SCALE_MAX, CLOCK_SCALE_MIN};
 use crate::wallpaper::desktop::{self, Host};
 use crate::ClockWindow;
 use slint::{ComponentHandle, SharedString, Timer, TimerMode};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, SYSTEMTIME};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
@@ -120,6 +120,28 @@ fn register_fonts() -> bool {
     collection.family_id("Anurati").is_some()
 }
 
+static DAY_FONT: OnceLock<&'static str> = OnceLock::new();
+
+/// Loads user-supplied fonts. Must run after Slint has created a window.
+pub(crate) fn init_fonts() {
+    let font = if register_fonts() { "Anurati" } else { "Quicksand" };
+    let _ = DAY_FONT.set(font);
+}
+
+pub(crate) fn day_font() -> &'static str {
+    DAY_FONT.get().copied().unwrap_or("Quicksand")
+}
+
+/// Current date/time texts for the settings preview.
+pub(crate) fn preview_text(hour24: bool, date_fmt: &str) -> (String, String, String) {
+    let fmt = if CLOCK_DATE_FORMATS.contains(&date_fmt) {
+        date_fmt
+    } else {
+        CLOCK_DATE_FORMATS[0]
+    };
+    format_clock(&unsafe { GetLocalTime() }, hour24, fmt)
+}
+
 #[derive(Default)]
 struct Applied {
     day: String,
@@ -129,6 +151,7 @@ struct Applied {
     y: i32,
     w: i32,
     h: i32,
+    scale: f32,
     positioned: bool,
 }
 
@@ -205,13 +228,13 @@ impl ClockCtx {
     }
 
     fn tick(&self, window: &ClockWindow) {
-        let (enabled, position, margin_x, margin_y, hour24, date_fmt) = {
+        let (enabled, clock_x, clock_y, scale_percent, hour24, date_fmt) = {
             let s = self.core.settings.lock().unwrap();
             (
                 s.clock_enabled,
-                s.clock_position,
-                s.clock_margin_x,
-                s.clock_margin_y,
+                s.clock_x,
+                s.clock_y,
+                s.clock_scale.clamp(CLOCK_SCALE_MIN, CLOCK_SCALE_MAX),
                 s.clock_24h,
                 s.clock_date_format.clone(),
             )
@@ -253,23 +276,25 @@ impl ClockCtx {
         };
         let (day, date, time) = format_clock(&now, hour24, fmt);
 
-        let scale = window.window().scale_factor().max(0.25);
-        let w = (WIDTH * scale).round() as i32;
-        let h = (HEIGHT * scale).round() as i32;
+        let factor = scale_percent as f32 / 100.0;
+        let dpi = window.window().scale_factor().max(0.25);
+        let w = (WIDTH * factor * dpi).round() as i32;
+        let h = (HEIGHT * factor * dpi).round() as i32;
         let (wx, wy, ww, wh) = crate::island::primary_work_area();
-        let x = wx + (ww - w) / 2 + (margin_x as f32 * scale).round() as i32;
-        let y_base = match position {
-            ClockPosition::Top => wy,
-            ClockPosition::Center => wy + (wh - h) / 2,
-            ClockPosition::Bottom => wy + wh - h,
-        };
-        let y = y_base + (margin_y as f32 * scale).round() as i32;
+        let max_x = (ww as f32 / 2.0 - WIDTH * factor * dpi / 2.0).max(0.0);
+        let max_y = (wh as f32 / 2.0 - HEIGHT * factor * dpi / 2.0).max(0.0);
+        let cx = wx as f32 + ww as f32 / 2.0 + (clock_x as f32).clamp(-max_x, max_x);
+        let cy = wy as f32 + wh as f32 / 2.0 + (clock_y as f32).clamp(-max_y, max_y);
         let mut origin = POINT { x: 0, y: 0 };
         let _ = unsafe { ClientToScreen(host.hwnd, &mut origin) };
-        let x = x - origin.x;
-        let y = y - origin.y;
+        let x = cx.round() as i32 - w / 2 - origin.x;
+        let y = cy.round() as i32 - h / 2 - origin.y;
 
         let mut applied = self.applied.borrow_mut();
+        if applied.scale != factor {
+            window.set_scale(factor);
+            applied.scale = factor;
+        }
         if applied.day != day {
             window.set_day(SharedString::from(&day));
             applied.day = day;
@@ -312,8 +337,7 @@ impl Drop for Clock {
 impl Clock {
     pub fn new(core: Arc<AppCore>) -> anyhow::Result<Self> {
         let window = ClockWindow::new()?;
-        let day_font = if register_fonts() { "Anurati" } else { "Quicksand" };
-        window.set_day_font(SharedString::from(day_font));
+        window.set_day_font(SharedString::from(day_font()));
         // Shown once so winit creates the HWND; afterwards only shown natively.
         window.show()?;
         let ctx = Arc::new(ClockCtx::new(core));

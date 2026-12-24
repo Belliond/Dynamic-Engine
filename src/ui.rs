@@ -1,7 +1,7 @@
 //! Library window: Slint callbacks and periodic state -> UI refresh.
 
 use crate::app::{display_name, AppCore};
-use crate::config::{ClockPosition, Fit, CLOCK_DATE_FORMATS};
+use crate::config::{Fit, CLOCK_DATE_FORMATS};
 use crate::wallpaper::EngineStatus;
 use crate::{LibraryWindow, WallpaperRow};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
@@ -102,6 +102,8 @@ fn pick_wallpaper_file(owner: Option<HWND>) -> Option<String> {
 
 pub fn create_library(core: Arc<AppCore>) -> anyhow::Result<LibraryWindow> {
     let window = LibraryWindow::new()?;
+    // Fontique needs Slint's platform initialized, which LibraryWindow::new() does.
+    crate::clock::init_fonts();
 
     let weak = window.as_weak();
     let c = core.clone();
@@ -131,18 +133,9 @@ pub fn create_library(core: Arc<AppCore>) -> anyhow::Result<LibraryWindow> {
     let c = core.clone();
     window.on_clock_toggled(move |enabled| c.set_clock_enabled(enabled));
     let c = core.clone();
-    window.on_clock_position_changed(move |index| {
-        if let Some(position) = usize::try_from(index)
-            .ok()
-            .and_then(|i| ClockPosition::ALL.get(i))
-        {
-            c.set_clock_position(*position);
-        }
-    });
+    window.on_clock_moved(move |x, y| c.set_clock_position(x.round() as i32, y.round() as i32));
     let c = core.clone();
-    window.on_clock_margin_x_changed(move |value| c.set_clock_margin_x(value));
-    let c = core.clone();
-    window.on_clock_margin_y_changed(move |value| c.set_clock_margin_y(value));
+    window.on_clock_scale_changed(move |value| c.set_clock_scale(value.round() as i32));
     let c = core.clone();
     window.on_clock_24h_toggled(move |enabled| c.set_clock_24h(enabled));
     let c = core;
@@ -227,19 +220,6 @@ pub fn refresh_library(window: &LibraryWindow, core: &AppCore) {
     if window.get_clock_enabled() != settings.clock_enabled {
         window.set_clock_enabled(settings.clock_enabled);
     }
-    let clock_position = ClockPosition::ALL
-        .iter()
-        .position(|p| *p == settings.clock_position)
-        .unwrap_or(1) as i32;
-    if window.get_clock_position_index() != clock_position {
-        window.set_clock_position_index(clock_position);
-    }
-    if window.get_clock_margin_x() != settings.clock_margin_x {
-        window.set_clock_margin_x(settings.clock_margin_x);
-    }
-    if window.get_clock_margin_y() != settings.clock_margin_y {
-        window.set_clock_margin_y(settings.clock_margin_y);
-    }
     if window.get_clock_24h() != settings.clock_24h {
         window.set_clock_24h(settings.clock_24h);
     }
@@ -249,5 +229,41 @@ pub fn refresh_library(window: &LibraryWindow, core: &AppCore) {
         .unwrap_or(0) as i32;
     if window.get_clock_dateformat_index() != date_index {
         window.set_clock_dateformat_index(date_index);
+    }
+    if (window.get_clock_x() - settings.clock_x as f32).abs() > 0.01 {
+        window.set_clock_x(settings.clock_x as f32);
+    }
+    if (window.get_clock_y() - settings.clock_y as f32).abs() > 0.01 {
+        window.set_clock_y(settings.clock_y as f32);
+    }
+    if (window.get_clock_scale() - settings.clock_scale as f32).abs() > 0.01 {
+        window.set_clock_scale(settings.clock_scale as f32);
+    }
+
+    // Desktop preview: work area in physical pixels and the clock's live text.
+    let (_, _, work_w, work_h) = crate::island::primary_work_area();
+    if (window.get_work_width() - work_w as f32).abs() > 0.5 {
+        window.set_work_width(work_w as f32);
+    }
+    if (window.get_work_height() - work_h as f32).abs() > 0.5 {
+        window.set_work_height(work_h as f32);
+    }
+    let dpi = window.window().scale_factor();
+    if (window.get_dpi_scale() - dpi).abs() > 0.001 {
+        window.set_dpi_scale(dpi);
+    }
+    let (day, date, time) = crate::clock::preview_text(settings.clock_24h, &settings.clock_date_format);
+    if window.get_clock_day().as_str() != day {
+        window.set_clock_day(SharedString::from(day));
+    }
+    if window.get_clock_date().as_str() != date {
+        window.set_clock_date(SharedString::from(date));
+    }
+    if window.get_clock_time().as_str() != time {
+        window.set_clock_time(SharedString::from(time));
+    }
+    let font = crate::clock::day_font();
+    if window.get_clock_day_font().as_str() != font {
+        window.set_clock_day_font(SharedString::from(font));
     }
 }
