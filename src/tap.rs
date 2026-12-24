@@ -272,6 +272,7 @@ struct ControlInfo {
 struct TaskbarEntry {
     window: isize,
     background: ControlInfo,
+    border: ControlInfo,
 }
 
 #[derive(Default)]
@@ -594,6 +595,75 @@ unsafe fn register_background(site: *mut c_void, frame: u64, shape_handle: u64) 
     }
 }
 
+unsafe fn register_border(site: *mut c_void, frame: u64, shape_handle: u64) {
+    let Some(insp) = get_inspectable(site, shape_handle) else {
+        return;
+    };
+    let Some(shape) = com_qi(insp, &IID_ISHAPE) else {
+        com_release(insp);
+        return;
+    };
+    com_release(insp);
+    let vtbl = *(shape as *const *const IShapeVtbl);
+    let mut fill: *mut c_void = std::ptr::null_mut();
+    let hr = ((*vtbl).fill)(shape, &mut fill);
+    let original = if hr.0 >= 0 { fill } else { std::ptr::null_mut() };
+
+    let mut inserted = false;
+    let old = {
+        let mut st = state();
+        if let Some((_, tb)) = st.taskbars.iter_mut().find(|(h, _)| *h == frame) {
+            let old = tb.border;
+            tb.border = ControlInfo {
+                shape: shape as usize,
+                original: original as usize,
+                ..Default::default()
+            };
+            inserted = true;
+            Some(old)
+        } else {
+            None
+        }
+    };
+    if let Some(old) = old {
+        release_control(old);
+    }
+    if inserted {
+        log(&format!(
+            "border registered for frame {frame:x}, has_original={}",
+            !original.is_null()
+        ));
+    } else {
+        com_release(shape);
+        com_release(original);
+    }
+}
+
+unsafe fn create_transparent_brush() -> Option<*mut c_void> {
+    let class = HSTRING::from("Windows.UI.Xaml.Media.SolidColorBrush");
+    let insp = RoActivateInstance(&class).ok()?;
+    let solid = com_qi(insp.as_raw(), &IID_ISOLIDCOLORBRUSH);
+    drop(insp);
+    let solid = solid?;
+    let vtbl = *(solid as *const *const ISolidColorBrushVtbl);
+    let hr = ((*vtbl).set_color)(
+        solid,
+        WinColor {
+            a: 0,
+            r: 0,
+            g: 0,
+            b: 0,
+        },
+    );
+    let brush = if hr.0 >= 0 {
+        com_qi(solid, &IID_IBRUSH)
+    } else {
+        None
+    };
+    com_release(solid);
+    brush
+}
+
 unsafe fn register_taskbar(frame: u64, xaml_window: HWND) {
     let taskbar_parent = GetAncestor(xaml_window, GA_PARENT);
     {
@@ -606,6 +676,7 @@ unsafe fn register_taskbar(frame: u64, xaml_window: HWND) {
                 TaskbarEntry {
                     window: xaml_window.0 as isize,
                     background: ControlInfo::default(),
+                    border: ControlInfo::default(),
                 },
             ));
         }
@@ -669,7 +740,9 @@ unsafe fn on_rectangle_added(
     handle: u64,
     name: &str,
 ) {
-    if name != "BackgroundFill" {
+    let is_fill = name == "BackgroundFill";
+    let is_stroke = name == "BackgroundStroke";
+    if !is_fill && !is_stroke {
         return;
     }
     let frame = {
@@ -679,14 +752,18 @@ unsafe fn on_rectangle_added(
     let Some(frame) = frame else {
         return;
     };
-    register_background(watcher_site, frame, handle);
+    if is_fill {
+        register_background(watcher_site, frame, handle);
+    } else {
+        register_border(watcher_site, frame, handle);
+    }
 }
 
 unsafe fn apply_message(taskbar: HWND, mode: u32, color: u32, caller_pid: u32) -> isize {
     if caller_pid != 0 {
         ensure_watch(caller_pid);
     }
-    let targets: Vec<(u64, ControlInfo)> = {
+    let targets: Vec<(u64, ControlInfo, ControlInfo)> = {
         let st = state();
         st.taskbars
             .iter()
@@ -694,14 +771,98 @@ unsafe fn apply_message(taskbar: HWND, mode: u32, color: u32, caller_pid: u32) -
                 tb.background.shape != 0
                     && GetAncestor(HWND(tb.window as *mut c_void), GA_PARENT) == taskbar
             })
-            .map(|(h, tb)| (*h, tb.background))
+            .map(|(h, tb)| (*h, tb.background, tb.border))
             .collect()
     };
     if targets.is_empty() {
         return 0;
     }
     let mut success = false;
-    for (frame, control) in targets {
+    for (frame, control, border) in targets {
+        if border.shape != 0 {
+            let bshape = border.shape as *mut c_void;
+            let bvtbl = *(bshape as *const *const IShapeVtbl);
+            if mode == 0 {
+                if border.applied != 0 && border.original != 0 {
+                    let hr = ((*bvtbl).set_fill)(bshape, border.original as *mut c_void);
+                    if hr.0 >= 0 {
+                        let old = {
+                            let mut st = state();
+                            if let Some((_, tb)) =
+                                st.taskbars.iter_mut().find(|(h, _)| *h == frame)
+                            {
+                                let old = tb.border.applied;
+                                tb.border.applied = 0;
+                                tb.border.applied_mode = 0;
+                                tb.border.applied_color = 0;
+                                Some(old)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(old) = old {
+                            com_release(old as *mut c_void);
+                        }
+                    }
+                }
+            } else if border.applied == 0 {
+                let mut original = border.original;
+                if original == 0 {
+                    let mut fill: *mut c_void = std::ptr::null_mut();
+                    let hr = ((*bvtbl).fill)(bshape, &mut fill);
+                    if hr.0 >= 0 && !fill.is_null() {
+                        let mut stored = false;
+                        {
+                            let mut st = state();
+                            if let Some((_, tb)) =
+                                st.taskbars.iter_mut().find(|(h, _)| *h == frame)
+                            {
+                                if tb.border.shape == border.shape && tb.border.original == 0 {
+                                    tb.border.original = fill as usize;
+                                    stored = true;
+                                }
+                            }
+                        }
+                        if stored {
+                            original = fill as usize;
+                        } else {
+                            com_release(fill);
+                        }
+                    }
+                }
+                if original != 0 {
+                    if let Some(brush) = create_transparent_brush() {
+                        let hr = ((*bvtbl).set_fill)(bshape, brush);
+                        if hr.0 >= 0 {
+                            let old = {
+                                let mut st = state();
+                                if let Some((_, tb)) =
+                                    st.taskbars.iter_mut().find(|(h, _)| *h == frame)
+                                {
+                                    if tb.border.shape == border.shape {
+                                        let old = tb.border.applied;
+                                        tb.border.applied = brush as usize;
+                                        tb.border.applied_mode = mode;
+                                        Some(old)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            };
+                            match old {
+                                Some(old) => com_release(old as *mut c_void),
+                                None => com_release(brush),
+                            }
+                        } else {
+                            com_release(brush);
+                        }
+                    }
+                }
+            }
+        }
+
         let shape = control.shape as *mut c_void;
         let vtbl = *(shape as *const *const IShapeVtbl);
 
@@ -953,6 +1114,7 @@ unsafe extern "system" fn watcher_on_change(
         };
         if let Some(tb) = removed {
             release_control(tb.background);
+            release_control(tb.border);
         }
         return S_OK;
     }
