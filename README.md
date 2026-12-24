@@ -62,8 +62,7 @@ needs it. A `cargo run` or `cargo build` debug build works from `target\debug\`.
 - The Desktop clock card in the library window shows a live mini-desktop preview: drag
   the clock there to place it, use the Size slider (50–200%) to resize it, and set
   12/24-hour time, date format and visibility. **Desktop clock** in the tray menu toggles it.
-  If Explorer restarts the clock stays hidden until the app is restarted (the wallpaper
-  recovers by itself).
+  If Explorer restarts, both the wallpaper and the clock recover by themselves.
 - Settings live in `%APPDATA%\DynamicEngine\settings.json`.
 
 ## License

@@ -157,27 +157,80 @@ struct Applied {
 
 struct ClockCtx {
     core: Arc<AppCore>,
+    window: RefCell<Option<ClockWindow>>,
     hwnd: Cell<isize>,
     host: RefCell<Option<Host>>,
     visible: Cell<bool>,
     applied: RefCell<Applied>,
-    gave_up: Cell<bool>,
 }
 
 impl ClockCtx {
     fn new(core: Arc<AppCore>) -> Self {
         Self {
             core,
+            window: RefCell::new(None),
             hwnd: Cell::new(0),
             host: RefCell::new(None),
             visible: Cell::new(false),
             applied: RefCell::new(Applied::default()),
-            gave_up: Cell::new(false),
         }
     }
 
     fn native_hwnd(&self) -> HWND {
         HWND(self.hwnd.get() as *mut c_void)
+    }
+
+    /// Builds a fresh Slint window with its HWND created and hidden natively
+    /// until `tick` parents it to the desktop host and shows it.
+    fn new_window() -> anyhow::Result<ClockWindow> {
+        let window = ClockWindow::new()?;
+        window.set_day_font(SharedString::from(day_font()));
+        // Shown once so winit creates the HWND; afterwards only shown natively.
+        window.show()?;
+        if let Some(hwnd) = crate::ui::hwnd_of(&window.window()) {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+        Ok(window)
+    }
+
+    fn ensure_window(&self) -> bool {
+        let dead = self.hwnd.get() != 0
+            && !unsafe { IsWindow(Some(HWND(self.hwnd.get() as *mut c_void))).as_bool() };
+        if !dead && self.window.borrow().is_some() {
+            return true;
+        }
+        if dead {
+            // Explorer restarted and destroyed the parented child: rebuild the Slint
+            // window and attach it to the new desktop host on this tick.
+            eprintln!("Dynamic Engine: desktop host restarted, recreating clock window");
+        }
+        *self.window.borrow_mut() = None;
+        self.hwnd.set(0);
+        *self.host.borrow_mut() = None;
+        self.visible.set(false);
+        *self.applied.borrow_mut() = Applied::default();
+        match Self::new_window() {
+            Ok(w) => {
+                *self.window.borrow_mut() = Some(w);
+                true
+            }
+            Err(e) => {
+                eprintln!("Dynamic Engine: clock window recreate failed: {e}");
+                false
+            }
+        }
+    }
+
+    fn tick_once(&self) {
+        if !self.ensure_window() {
+            return;
+        }
+        let window = self.window.borrow();
+        if let Some(window) = window.as_ref() {
+            self.tick(window);
+        }
     }
 
     fn ensure_attached(&self, window: &ClockWindow) -> bool {
@@ -186,13 +239,6 @@ impl ClockCtx {
         };
         if self.hwnd.get() == hwnd.0 as isize && self.host.borrow().is_some() {
             return true;
-        }
-        if self.hwnd.get() == hwnd.0 as isize && !unsafe { IsWindow(Some(hwnd)).as_bool() } {
-            // shortcut: Explorer restart destroys the parented child; clock stays gone until app restart (wallpaper recovers itself). Upgrade: recreate the Slint window on host loss.
-            if !self.gave_up.replace(true) {
-                eprintln!("Dynamic Engine: clock window was destroyed with the desktop host");
-            }
-            return false;
         }
         let Ok(host) = desktop::find_host() else {
             return false;
@@ -324,39 +370,34 @@ impl ClockCtx {
 }
 
 pub struct Clock {
-    window: ClockWindow,
+    ctx: Arc<ClockCtx>,
     _timer: Timer,
 }
 
 impl Drop for Clock {
     fn drop(&mut self) {
-        let _ = self.window.hide();
+        if let Some(window) = self.ctx.window.borrow().as_ref() {
+            let _ = window.hide();
+        }
     }
 }
 
 impl Clock {
     pub fn new(core: Arc<AppCore>) -> anyhow::Result<Self> {
-        let window = ClockWindow::new()?;
-        window.set_day_font(SharedString::from(day_font()));
-        // Shown once so winit creates the HWND; afterwards only shown natively.
-        window.show()?;
         let ctx = Arc::new(ClockCtx::new(core));
-        ctx.tick(&window);
-
-        let weak = window.as_weak();
+        if !ctx.ensure_window() {
+            anyhow::bail!("failed to create clock window");
+        }
+        ctx.tick_once();
         let timer_ctx = ctx.clone();
         let timer = Timer::default();
         timer.start(
             TimerMode::Repeated,
             Duration::from_millis(TIMER_MS),
-            move || {
-                if let Some(w) = weak.upgrade() {
-                    timer_ctx.tick(&w);
-                }
-            },
+            move || timer_ctx.tick_once(),
         );
         Ok(Self {
-            window,
+            ctx,
             _timer: timer,
         })
     }
