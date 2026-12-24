@@ -14,6 +14,14 @@ impl Fit {
     pub const ALL: [Fit; 4] = [Fit::Fill, Fit::Fit, Fit::Stretch, Fit::Center];
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskbarMode {
+    Off,
+    Clear,
+    Acrylic,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -24,6 +32,7 @@ pub struct Settings {
     pub island_enabled: bool,
     pub island_autoclear_secs: u64,
     pub autostart: bool,
+    pub taskbar: TaskbarMode,
 }
 
 impl Default for Settings {
@@ -36,6 +45,7 @@ impl Default for Settings {
             island_enabled: true,
             island_autoclear_secs: 900,
             autostart: false,
+            taskbar: TaskbarMode::Off,
         }
     }
 }
@@ -107,6 +117,7 @@ mod tests {
         assert!(s.add_wallpaper("C:\\wallpapers\\b.gif"));
         s.fit = Fit::Fit;
         s.island_enabled = false;
+        s.taskbar = TaskbarMode::Acrylic;
         s.save_to(&path).unwrap();
         let loaded = Settings::load_from(&path);
         assert_eq!(s, loaded);

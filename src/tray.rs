@@ -1,6 +1,7 @@
 //! System tray icon + popup menu on its own Win32 message-loop thread.
 
 use crate::app::{AppCore, AppEvent};
+use crate::config::TaskbarMode;
 use std::ffi::c_void;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -21,6 +22,8 @@ const ID_PAUSE: u32 = 2;
 const ID_ISLAND: u32 = 3;
 const ID_QUIT: u32 = 4;
 const ID_OVERLAY: u32 = 5;
+const ID_TASKBAR_CLEAR: u32 = 6;
+const ID_TASKBAR_ACRYLIC: u32 = 7;
 
 struct TrayCtx {
     core: Arc<AppCore>,
@@ -59,9 +62,9 @@ unsafe fn show_menu(hwnd: HWND, ctx: &TrayCtx) {
     let Ok(menu) = CreatePopupMenu() else {
         return;
     };
-    let (paused, island) = {
+    let (paused, island, taskbar) = {
         let s = ctx.core.settings.lock().unwrap();
-        (s.paused, s.island_enabled)
+        (s.paused, s.island_enabled, s.taskbar)
     };
     append_item(menu, MF_STRING, ID_SHOW, "Open Dynamic Engine");
     append_item(
@@ -75,6 +78,19 @@ unsafe fn show_menu(hwnd: HWND, ctx: &TrayCtx) {
         MF_STRING,
         ID_ISLAND,
         if island { "Hide Dynamic Island" } else { "Show Dynamic Island" },
+    );
+    let check = |on: bool| if on { MF_CHECKED } else { MF_STRING };
+    append_item(
+        menu,
+        MF_STRING | check(taskbar == TaskbarMode::Clear),
+        ID_TASKBAR_CLEAR,
+        "Transparent taskbar",
+    );
+    append_item(
+        menu,
+        MF_STRING | check(taskbar == TaskbarMode::Acrylic),
+        ID_TASKBAR_ACRYLIC,
+        "Acrylic taskbar (blur)",
     );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     append_item(
@@ -108,6 +124,16 @@ unsafe fn show_menu(hwnd: HWND, ctx: &TrayCtx) {
         }
         ID_PAUSE => ctx.core.set_paused(!paused),
         ID_ISLAND => ctx.core.set_island_enabled(!island),
+        ID_TASKBAR_CLEAR => ctx.core.set_taskbar_mode(if taskbar == TaskbarMode::Clear {
+            TaskbarMode::Off
+        } else {
+            TaskbarMode::Clear
+        }),
+        ID_TASKBAR_ACRYLIC => ctx.core.set_taskbar_mode(if taskbar == TaskbarMode::Acrylic {
+            TaskbarMode::Off
+        } else {
+            TaskbarMode::Acrylic
+        }),
         ID_OVERLAY => crate::nvidia::opt_out(),
         ID_QUIT => {
             let _ = ctx.app_tx.send(AppEvent::Quit);

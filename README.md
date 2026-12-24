@@ -9,6 +9,7 @@ A free, open-source, low-RAM live wallpaper engine for Windows, written in Rust.
   video processor doing the NV12 conversion and the scaling (no D3D12, no shaders)
 - **Dynamic Island**: an always-on-top pill at the top of the screen that temporarily holds files you drop on it. It never copies or moves files; drag files back out, reveal them in Explorer, or let the shelf auto-clear.
 - Fit modes: Fill, Fit, Stretch, Center
+- **Taskbar transparency** (Windows 11 22H2+): Clear (fully transparent) or Acrylic (blurred tint), like TranslucentTB. Uses an injected `explorer_tap.dll` to restyle the taskbar's XAML background.
 - Tray icon, optional start with Windows, single small process (no WebView2/Electron/FFmpeg)
 
 ## The NVIDIA overlay's FPS counter
@@ -36,7 +37,9 @@ Requires a Rust toolchain and a C linker (MinGW or MSVC):
 cargo build --release
 ```
 
-The executable is at `target\release\dynamic-engine.exe`.
+Outputs: `target\release\dynamic-engine.exe` and `target\release\explorer_tap.dll`.
+Keep `explorer_tap.dll` in the same folder as the executable; the taskbar feature
+needs it. A `cargo run` or `cargo build` debug build works from `target\debug\`.
 
 ## Usage
 
@@ -49,6 +52,12 @@ The executable is at `target\release\dynamic-engine.exe`.
   - Hover the island to expand it.
   - Click a row to reveal the file in Explorer; drag a row out to drop it into another app.
   - Click the footer to clear the shelf. Files are cleared automatically after 15 minutes of inactivity.
+- Right-click the tray icon and pick **Transparent taskbar** or **Acrylic taskbar (blur)**
+  to restyle the taskbar (click the checked item again to restore Windows' default).
+  Turning it off, quitting, or a crash restores the default taskbar; if Explorer restarts,
+  the app re-injects automatically. This uses an undocumented Windows API (the same
+  approach TranslucentTB uses on recent Windows 11 builds), so some antivirus tools may
+  flag it, and Explorer restarts may briefly show the default taskbar.
 - Settings live in `%APPDATA%\DynamicEngine\settings.json`.
 
 ## License

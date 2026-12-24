@@ -4,6 +4,7 @@ mod app;
 mod config;
 mod island;
 mod nvidia;
+mod taskbar;
 mod tray;
 mod ui;
 mod wallpaper;
@@ -59,6 +60,7 @@ fn run() -> anyhow::Result<()> {
     };
     let minimized = std::env::args().any(|a| a == "--minimized");
     let settings = Settings::load();
+    taskbar::start(settings.taskbar);
     let engine = wallpaper::start(&settings);
     let core = AppCore::new(settings, engine);
     let (app_tx, app_rx) = mpsc::channel::<AppEvent>();
@@ -109,6 +111,7 @@ fn run() -> anyhow::Result<()> {
 
     drop(timer);
     let _ = core.engine.tx.send(EngineCommand::Shutdown);
+    taskbar::shutdown();
     tray.stop();
     drop(island);
     if let Some(join) = core.engine.join.lock().unwrap().take() {

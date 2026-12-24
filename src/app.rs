@@ -148,6 +148,13 @@ impl AppCore {
         Self::save_locked(&s);
     }
 
+    pub fn set_taskbar_mode(&self, mode: crate::config::TaskbarMode) {
+        let mut s = self.settings.lock().unwrap();
+        s.taskbar = mode;
+        Self::save_locked(&s);
+        crate::taskbar::set_mode(mode);
+    }
+
     pub fn set_autostart(&self, enabled: bool) {
         if let Err(e) = set_autostart_registry(enabled) {
             eprintln!("Dynamic Engine: autostart update failed: {e}");
