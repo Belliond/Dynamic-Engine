@@ -43,9 +43,13 @@ fn main() {
 }
 
 fn run() -> anyhow::Result<()> {
+    let minimized = std::env::args().any(|a| a == "--minimized");
     let _mutex = unsafe { CreateMutexW(None, false, w!("Global\\DynamicEngine")) };
     if let Ok(_handle) = &_mutex {
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            if !minimized {
+                tray::show_existing();
+            }
             return Ok(());
         }
     }
@@ -59,7 +63,6 @@ fn run() -> anyhow::Result<()> {
             windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         )
     };
-    let minimized = std::env::args().any(|a| a == "--minimized");
     let settings = Settings::load();
     taskbar::start(settings.taskbar);
     let engine = wallpaper::start(&settings);

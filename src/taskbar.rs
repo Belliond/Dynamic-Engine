@@ -75,6 +75,18 @@ pub fn shutdown() {
     }
 }
 
+/// Sleep in small steps so quitting is not blocked by the Explorer settle wait.
+fn pause(duration: Duration) {
+    let deadline = Instant::now() + duration;
+    while !STOP.load(Ordering::SeqCst) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(50)));
+    }
+}
+
 unsafe fn find_tray() -> Option<HWND> {
     FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok()
 }
@@ -181,16 +193,16 @@ fn run() {
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(250));
+            pause(Duration::from_millis(250));
             continue;
         }
 
         let Some(tray) = tray else {
-            std::thread::sleep(Duration::from_millis(250));
+            pause(Duration::from_millis(250));
             continue;
         };
         if tray_pid == 0 || tray_tid == 0 {
-            std::thread::sleep(Duration::from_millis(250));
+            pause(Duration::from_millis(250));
             continue;
         }
 
@@ -201,7 +213,10 @@ fn run() {
             inject_started = None;
             let remaining = EXPLORER_SETTLE.saturating_sub(seen_at.elapsed());
             if !remaining.is_zero() {
-                std::thread::sleep(remaining);
+                pause(remaining);
+                if STOP.load(Ordering::SeqCst) {
+                    continue;
+                }
             }
             let module = match hmod {
                 Some(h) => h,
@@ -211,7 +226,7 @@ fn run() {
                         h
                     }
                     None => {
-                        std::thread::sleep(Duration::from_millis(500));
+                        pause(Duration::from_millis(500));
                         continue;
                     }
                 },
@@ -221,7 +236,7 @@ fn run() {
             };
             let Some(proc) = proc else {
                 log("CallWndProc export missing");
-                std::thread::sleep(Duration::from_millis(500));
+                pause(Duration::from_millis(500));
                 continue;
             };
             let hookproc: HOOKPROC = unsafe { std::mem::transmute(proc) };
@@ -240,7 +255,7 @@ fn run() {
                 Err(e) => {
                     log(&format!("SetWindowsHookExW failed: {e}"));
                     active_pid = None;
-                    std::thread::sleep(Duration::from_millis(500));
+                    pause(Duration::from_millis(500));
                     continue;
                 }
             }
@@ -271,7 +286,7 @@ fn run() {
                 log("taskbar appearance active, hook removed");
             }
         }
-        std::thread::sleep(Duration::from_millis(if ok && result == 1 { 1000 } else { 250 }));
+        pause(Duration::from_millis(if ok && result == 1 { 1000 } else { 250 }));
     }
 }
 

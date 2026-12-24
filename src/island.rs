@@ -39,6 +39,7 @@ use windows::Win32::UI::Shell::{
     SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteW, SetWindowSubclass, DROPFILES,
     HDROP,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -278,7 +279,13 @@ impl IslandCtx {
         if unsafe { GetCursorPos(&mut pt) }.is_err() {
             return;
         }
-        self.pending.replace(self.hit_action(pt).map(|action| Pending { action, start: pt }));
+        let pending = self.hit_action(pt).map(|action| Pending { action, start: pt });
+        if pending.is_some() {
+            unsafe {
+                let _ = SetCapture(self.native_hwnd());
+            }
+        }
+        self.pending.replace(pending);
     }
 
     fn on_mouse_move(&self, wparam: WPARAM) {
@@ -541,7 +548,14 @@ unsafe extern "system" fn island_subclass(
         }
         WM_LBUTTONUP => {
             ctx.on_lbutton_up();
+            let _ = ReleaseCapture();
             LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            // Capture lost (drag started in another app, window hidden, ...): a stale
+            // pending click would otherwise block the shelf from collapsing forever.
+            ctx.pending.replace(None);
+            DefSubclassProc(hwnd, msg, wparam, lparam)
         }
         WM_RBUTTONUP => {
             ctx.on_rbutton_up();
@@ -744,8 +758,11 @@ impl IDropTarget_Impl for IslandDropTarget_Impl {
                 self.ctx.drag_over.set(true);
                 self.ctx.last_inside.set(Some(Instant::now()));
                 *pdweffect = DROPEFFECT_COPY;
-            } else if !pdweffect.is_null() {
-                *pdweffect = DROPEFFECT_NONE;
+            } else {
+                self.ctx.drag_over.set(false);
+                if !pdweffect.is_null() {
+                    *pdweffect = DROPEFFECT_NONE;
+                }
             }
         }
         Ok(())

@@ -192,14 +192,16 @@ impl Engine {
             }
         };
         self.hwnd = Some(hwnd);
-        match desktop::place(hwnd, host) {
-            Ok(()) => self.attached = Some(host),
-            Err(e) => {
-                self.last_error = Some(format!("desktop attach: {e}"));
-                self.refresh_status();
-                return;
-            }
+        if let Err(e) = desktop::place(hwnd, host) {
+            // Drop the half-built window so the next tick retries instead of
+            // seeing a live HWND with no renderer attached.
+            let _ = unsafe { DestroyWindow(hwnd) };
+            self.hwnd = None;
+            self.last_error = Some(format!("desktop attach: {e}"));
+            self.refresh_status();
+            return;
         }
+        self.attached = Some(host);
         let (_, _, vw, vh) = desktop::virtual_screen();
         match Renderer::new(hwnd, vw as u32, vh as u32) {
             Ok(mut r) => {
@@ -207,6 +209,9 @@ impl Engine {
                 self.renderer = Some(r);
             }
             Err(e) => {
+                let _ = unsafe { DestroyWindow(hwnd) };
+                self.hwnd = None;
+                self.attached = None;
                 self.last_error = Some(format!("renderer: {e}"));
                 self.refresh_status();
                 return;
@@ -301,6 +306,7 @@ impl Engine {
             return;
         }
         let mut uploaded = false;
+        let mut upload_recovered = false;
         if let (Some(renderer), Some(src)) = (self.renderer.as_mut(), self.source.as_mut()) {
             while let Some(frame) = src.update() {
                 let result = match &frame {
@@ -332,14 +338,30 @@ impl Engine {
                     self.refresh_status();
                     break;
                 }
+                if self.last_error.as_deref().is_some_and(|e| e.starts_with("upload:")) {
+                    upload_recovered = true;
+                }
                 uploaded = true;
             }
         }
+        if upload_recovered {
+            self.last_error = None;
+            self.refresh_status();
+        }
         if uploaded || self.dirty {
             if let Some(renderer) = self.renderer.as_mut() {
-                if let Err(e) = renderer.draw() {
-                    self.last_error = Some(format!("present: {e}"));
-                    self.refresh_status();
+                match renderer.draw() {
+                    Ok(()) => {
+                        // A transient present error is over once a frame lands.
+                        if self.last_error.as_deref().is_some_and(|e| e.starts_with("present:")) {
+                            self.last_error = None;
+                            self.refresh_status();
+                        }
+                    }
+                    Err(e) => {
+                        self.last_error = Some(format!("present: {e}"));
+                        self.refresh_status();
+                    }
                 }
             }
             self.dirty = false;

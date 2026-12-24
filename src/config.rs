@@ -105,7 +105,10 @@ impl Settings {
             std::fs::create_dir_all(dir)?;
         }
         let json = serde_json::to_string_pretty(self).expect("settings serialize");
-        std::fs::write(path, json)
+        // Atomic replace so a crash mid-write cannot leave a corrupt settings file.
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, path)
     }
 
     /// Adds a wallpaper path to the library and makes it active. Returns true if newly added.

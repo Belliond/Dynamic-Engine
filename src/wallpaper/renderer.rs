@@ -4,6 +4,7 @@
 //! and the scaling, so there is no shader and no d3dcompiler in the process.
 
 use anyhow::{anyhow, Result};
+use std::mem::ManuallyDrop;
 use windows::core::Interface;
 use windows::Win32::Foundation::{HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::*;
@@ -340,11 +341,11 @@ impl Renderer {
             self.vctx.VideoProcessorSetStreamSourceRect(&stage.processor, 0, true, Some(&src));
             self.vctx.VideoProcessorSetStreamDestRect(&stage.processor, 0, true, Some(&dst));
             self.vctx.VideoProcessorSetOutputTargetRect(&stage.processor, false, None);
-            let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
                 OutputIndex: 0,
                 InputFrameOrField: 0,
-                pInputSurface: std::mem::ManuallyDrop::new(Some(stage.input_view.clone())),
+                pInputSurface: ManuallyDrop::new(Some(stage.input_view.clone())),
                 ..Default::default()
             };
             let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
@@ -361,7 +362,15 @@ impl Renderer {
                 Some(&mut output_view),
             )?;
             let output_view = output_view.ok_or_else(|| anyhow!("no video processor output view"))?;
-            self.vctx.VideoProcessorBlt(&stage.processor, &output_view, 0, &[stream])?;
+            // ManuallyDrop keeps the C struct plain; release our clone after the blit.
+            let blit = self.vctx.VideoProcessorBlt(
+                &stage.processor,
+                &output_view,
+                0,
+                std::slice::from_ref(&stream),
+            );
+            ManuallyDrop::drop(&mut stream.pInputSurface);
+            blit?;
             let _ = self.swap.Present(1, DXGI_PRESENT(0));
         }
         Ok(())

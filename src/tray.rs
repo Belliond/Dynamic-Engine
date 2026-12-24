@@ -4,7 +4,7 @@ use crate::app::{AppCore, AppEvent};
 use crate::config::TaskbarMode;
 use std::ffi::c_void;
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -15,7 +15,10 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_TRAY: u32 = WM_APP + 1;
+const WM_SHOW_LIBRARY: u32 = WM_APP + 2;
 const TRAY_UID: u32 = 1;
+const TRAY_CLASS: PCWSTR = w!("DynamicEngineTray");
+const TRAY_TITLE: PCWSTR = w!("Dynamic Engine Tray");
 
 const ID_SHOW: u32 = 1;
 const ID_PAUSE: u32 = 2;
@@ -155,6 +158,27 @@ unsafe fn delete_icon(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
+unsafe fn add_icon(hwnd: HWND) {
+    let icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_UID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_TRAY,
+        hIcon: icon,
+        ..Default::default()
+    };
+    let tip: Vec<u16> = "Dynamic Engine".encode_utf16().collect();
+    nid.szTip[..tip.len()].copy_from_slice(&tip);
+    let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+}
+
+fn taskbar_created_msg() -> u32 {
+    static MSG: OnceLock<u32> = OnceLock::new();
+    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
+}
+
 unsafe extern "system" fn tray_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -176,6 +200,19 @@ unsafe extern "system" fn tray_wndproc(
         }
         return LRESULT(0);
     }
+    if msg == WM_SHOW_LIBRARY {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayCtx;
+        if !ptr.is_null() {
+            let _ = (*ptr).app_tx.send(AppEvent::ShowLibrary);
+        }
+        return LRESULT(0);
+    }
+    // Explorer restarted and recreated the taskbar: put our icon back.
+    let created = taskbar_created_msg();
+    if created != 0 && msg == created {
+        add_icon(hwnd);
+        return LRESULT(0);
+    }
     if msg == WM_CLOSE {
         delete_icon(hwnd);
         PostQuitMessage(0);
@@ -183,6 +220,28 @@ unsafe extern "system" fn tray_wndproc(
     }
     let _ = wparam;
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Brings the already-running instance's library window to the front.
+/// Retries briefly because the tray window is created late in startup.
+pub fn show_existing() -> bool {
+    for _ in 0..80 {
+        if let Ok(hwnd) = unsafe { FindWindowW(TRAY_CLASS, TRAY_TITLE) } {
+            if !hwnd.0.is_null() {
+                unsafe {
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                    if pid != 0 {
+                        let _ = AllowSetForegroundWindow(pid);
+                    }
+                    let _ = PostMessageW(Some(hwnd), WM_SHOW_LIBRARY, WPARAM(0), LPARAM(0));
+                }
+                return true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
 }
 
 pub fn spawn(core: Arc<AppCore>, app_tx: Sender<AppEvent>) -> TrayHandle {
@@ -196,14 +255,14 @@ pub fn spawn(core: Arc<AppCore>, app_tx: Sender<AppEvent>) -> TrayHandle {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(tray_wndproc),
                 hInstance: hinstance,
-                lpszClassName: w!("DynamicEngineTray"),
+                lpszClassName: TRAY_CLASS,
                 ..Default::default()
             };
             let _ = RegisterClassExW(&wc);
             let hwnd = match CreateWindowExW(
                 WINDOW_EX_STYLE(0),
-                w!("DynamicEngineTray"),
-                w!("Dynamic Engine Tray"),
+                TRAY_CLASS,
+                TRAY_TITLE,
                 WS_OVERLAPPEDWINDOW,
                 0,
                 0,
@@ -222,20 +281,7 @@ pub fn spawn(core: Arc<AppCore>, app_tx: Sender<AppEvent>) -> TrayHandle {
                 }
             };
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx as isize);
-
-            let icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
-            let mut nid = NOTIFYICONDATAW {
-                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                hWnd: hwnd,
-                uID: TRAY_UID,
-                uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-                uCallbackMessage: WM_TRAY,
-                hIcon: icon,
-                ..Default::default()
-            };
-            let tip: Vec<u16> = "Dynamic Engine".encode_utf16().collect();
-            nid.szTip[..tip.len()].copy_from_slice(&tip);
-            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+            add_icon(hwnd);
 
             let _ = hwnd_tx.send(hwnd.0 as isize);
             let mut msg = MSG::default();
