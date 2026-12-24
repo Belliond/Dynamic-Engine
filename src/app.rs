@@ -1,7 +1,7 @@
 //! Shared application state. Lives on the main thread's event loop, but the tray
 //! thread and the OLE drop target also mutate it, so everything is behind mutexes.
 
-use crate::config::{Fit, Settings};
+use crate::config::{ClockPosition, Fit, Settings};
 use crate::wallpaper::{EngineCommand, EngineHandle};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -153,6 +153,45 @@ impl AppCore {
         s.taskbar = mode;
         Self::save_locked(&s);
         crate::taskbar::set_mode(mode);
+    }
+
+    pub fn set_clock_enabled(&self, enabled: bool) {
+        let mut s = self.settings.lock().unwrap();
+        s.clock_enabled = enabled;
+        Self::save_locked(&s);
+    }
+
+    pub fn set_clock_position(&self, position: ClockPosition) {
+        let mut s = self.settings.lock().unwrap();
+        s.clock_position = position;
+        Self::save_locked(&s);
+    }
+
+    pub fn set_clock_margin_x(&self, value: i32) {
+        let mut s = self.settings.lock().unwrap();
+        s.clock_margin_x = value;
+        Self::save_locked(&s);
+    }
+
+    pub fn set_clock_margin_y(&self, value: i32) {
+        let mut s = self.settings.lock().unwrap();
+        s.clock_margin_y = value;
+        Self::save_locked(&s);
+    }
+
+    pub fn set_clock_24h(&self, enabled: bool) {
+        let mut s = self.settings.lock().unwrap();
+        s.clock_24h = enabled;
+        Self::save_locked(&s);
+    }
+
+    pub fn set_clock_date_format(&self, index: usize) {
+        let Some(format) = crate::config::CLOCK_DATE_FORMATS.get(index) else {
+            return;
+        };
+        let mut s = self.settings.lock().unwrap();
+        s.clock_date_format = format.to_string();
+        Self::save_locked(&s);
     }
 
     pub fn set_autostart(&self, enabled: bool) {

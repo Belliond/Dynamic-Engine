@@ -1,7 +1,7 @@
 //! Library window: Slint callbacks and periodic state -> UI refresh.
 
 use crate::app::{display_name, AppCore};
-use crate::config::Fit;
+use crate::config::{ClockPosition, Fit, CLOCK_DATE_FORMATS};
 use crate::wallpaper::EngineStatus;
 use crate::{LibraryWindow, WallpaperRow};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
@@ -126,8 +126,31 @@ pub fn create_library(core: Arc<AppCore>) -> anyhow::Result<LibraryWindow> {
     window.on_pause_toggled(move |paused| c.set_paused(paused));
     let c = core.clone();
     window.on_island_toggled(move |enabled| c.set_island_enabled(enabled));
-    let c = core;
+    let c = core.clone();
     window.on_autostart_toggled(move |enabled| c.set_autostart(enabled));
+    let c = core.clone();
+    window.on_clock_toggled(move |enabled| c.set_clock_enabled(enabled));
+    let c = core.clone();
+    window.on_clock_position_changed(move |index| {
+        if let Some(position) = usize::try_from(index)
+            .ok()
+            .and_then(|i| ClockPosition::ALL.get(i))
+        {
+            c.set_clock_position(*position);
+        }
+    });
+    let c = core.clone();
+    window.on_clock_margin_x_changed(move |value| c.set_clock_margin_x(value));
+    let c = core.clone();
+    window.on_clock_margin_y_changed(move |value| c.set_clock_margin_y(value));
+    let c = core.clone();
+    window.on_clock_24h_toggled(move |enabled| c.set_clock_24h(enabled));
+    let c = core;
+    window.on_clock_dateformat_changed(move |index| {
+        if let Ok(index) = usize::try_from(index) {
+            c.set_clock_date_format(index);
+        }
+    });
 
     Ok(window)
 }
@@ -200,5 +223,31 @@ pub fn refresh_library(window: &LibraryWindow, core: &AppCore) {
     }
     if window.get_autostart() != settings.autostart {
         window.set_autostart(settings.autostart);
+    }
+    if window.get_clock_enabled() != settings.clock_enabled {
+        window.set_clock_enabled(settings.clock_enabled);
+    }
+    let clock_position = ClockPosition::ALL
+        .iter()
+        .position(|p| *p == settings.clock_position)
+        .unwrap_or(1) as i32;
+    if window.get_clock_position_index() != clock_position {
+        window.set_clock_position_index(clock_position);
+    }
+    if window.get_clock_margin_x() != settings.clock_margin_x {
+        window.set_clock_margin_x(settings.clock_margin_x);
+    }
+    if window.get_clock_margin_y() != settings.clock_margin_y {
+        window.set_clock_margin_y(settings.clock_margin_y);
+    }
+    if window.get_clock_24h() != settings.clock_24h {
+        window.set_clock_24h(settings.clock_24h);
+    }
+    let date_index = CLOCK_DATE_FORMATS
+        .iter()
+        .position(|f| *f == settings.clock_date_format)
+        .unwrap_or(0) as i32;
+    if window.get_clock_dateformat_index() != date_index {
+        window.set_clock_dateformat_index(date_index);
     }
 }

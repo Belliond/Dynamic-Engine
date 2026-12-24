@@ -24,6 +24,7 @@ const ID_QUIT: u32 = 4;
 const ID_OVERLAY: u32 = 5;
 const ID_TASKBAR_CLEAR: u32 = 6;
 const ID_TASKBAR_ACRYLIC: u32 = 7;
+const ID_CLOCK: u32 = 8;
 
 struct TrayCtx {
     core: Arc<AppCore>,
@@ -62,9 +63,9 @@ unsafe fn show_menu(hwnd: HWND, ctx: &TrayCtx) {
     let Ok(menu) = CreatePopupMenu() else {
         return;
     };
-    let (paused, island, taskbar) = {
+    let (paused, island, taskbar, clock) = {
         let s = ctx.core.settings.lock().unwrap();
-        (s.paused, s.island_enabled, s.taskbar)
+        (s.paused, s.island_enabled, s.taskbar, s.clock_enabled)
     };
     append_item(menu, MF_STRING, ID_SHOW, "Open Dynamic Engine");
     append_item(
@@ -80,6 +81,7 @@ unsafe fn show_menu(hwnd: HWND, ctx: &TrayCtx) {
         if island { "Hide Dynamic Island" } else { "Show Dynamic Island" },
     );
     let check = |on: bool| if on { MF_CHECKED } else { MF_STRING };
+    append_item(menu, MF_STRING | check(clock), ID_CLOCK, "Desktop clock");
     append_item(
         menu,
         MF_STRING | check(taskbar == TaskbarMode::Clear),
@@ -124,6 +126,7 @@ unsafe fn show_menu(hwnd: HWND, ctx: &TrayCtx) {
         }
         ID_PAUSE => ctx.core.set_paused(!paused),
         ID_ISLAND => ctx.core.set_island_enabled(!island),
+        ID_CLOCK => ctx.core.set_clock_enabled(!clock),
         ID_TASKBAR_CLEAR => ctx.core.set_taskbar_mode(if taskbar == TaskbarMode::Clear {
             TaskbarMode::Off
         } else {

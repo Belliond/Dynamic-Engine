@@ -22,6 +22,24 @@ pub enum TaskbarMode {
     Acrylic,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClockPosition {
+    Top,
+    Center,
+    Bottom,
+}
+
+impl ClockPosition {
+    pub const ALL: [ClockPosition; 3] = [ClockPosition::Top, ClockPosition::Center, ClockPosition::Bottom];
+}
+
+pub const CLOCK_DATE_FORMATS: [&str; 4] = [
+    "%d %b %Y",
+    "%d %B %Y",
+    "%d %B, %Y",
+    "%d %B, %Y.",
+];
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -33,6 +51,12 @@ pub struct Settings {
     pub island_autoclear_secs: u64,
     pub autostart: bool,
     pub taskbar: TaskbarMode,
+    pub clock_enabled: bool,
+    pub clock_position: ClockPosition,
+    pub clock_margin_x: i32,
+    pub clock_margin_y: i32,
+    pub clock_24h: bool,
+    pub clock_date_format: String,
 }
 
 impl Default for Settings {
@@ -46,6 +70,12 @@ impl Default for Settings {
             island_autoclear_secs: 900,
             autostart: false,
             taskbar: TaskbarMode::Off,
+            clock_enabled: true,
+            clock_position: ClockPosition::Center,
+            clock_margin_x: 0,
+            clock_margin_y: 0,
+            clock_24h: true,
+            clock_date_format: CLOCK_DATE_FORMATS[0].to_string(),
         }
     }
 }
@@ -118,6 +148,9 @@ mod tests {
         s.fit = Fit::Fit;
         s.island_enabled = false;
         s.taskbar = TaskbarMode::Acrylic;
+        s.clock_position = ClockPosition::Bottom;
+        s.clock_margin_x = 40;
+        s.clock_date_format = "%d %B, %Y".to_string();
         s.save_to(&path).unwrap();
         let loaded = Settings::load_from(&path);
         assert_eq!(s, loaded);

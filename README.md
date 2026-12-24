@@ -8,6 +8,7 @@ A free, open-source, low-RAM live wallpaper engine for Windows, written in Rust.
 - Renders behind the desktop icons through a D3D11 flip-model swapchain, with the GPU
   video processor doing the NV12 conversion and the scaling (no D3D12, no shaders)
 - **Dynamic Island**: an always-on-top pill at the top of the screen that temporarily holds files you drop on it. It never copies or moves files; drag files back out, reveal them in Explorer, or let the shelf auto-clear.
+- **Desktop clock**: a Mond/Rainmeter-style weekday, date and time widget drawn on the desktop behind the icons and below open windows. Configurable position (Top/Center/Bottom), offsets, 12/24-hour time and date format. Quicksand is bundled (OFL); drop `Anurati-Regular.otf` next to the exe, in `fonts/` or in `%APPDATA%\DynamicEngine\fonts` to use the Mond weekday font (otherwise it falls back to Quicksand).
 - Fit modes: Fill, Fit, Stretch, Center
 - **Taskbar transparency** (Windows 11 22H2+): Clear (fully transparent) or Acrylic (blurred tint), like TranslucentTB. Uses an injected `explorer_tap.dll` to restyle the taskbar's XAML background.
 - Tray icon, optional start with Windows, single small process (no WebView2/Electron/FFmpeg)
@@ -58,6 +59,10 @@ needs it. A `cargo run` or `cargo build` debug build works from `target\debug\`.
   the app re-injects automatically. This uses an undocumented Windows API (the same
   approach TranslucentTB uses on recent Windows 11 builds), so some antivirus tools may
   flag it, and Explorer restarts may briefly show the default taskbar.
+- The Desktop clock card in the library window and **Desktop clock** in the tray menu
+  toggle the clock and set its position, offsets, 24-hour time and date format.
+  If Explorer restarts the clock stays hidden until the app is restarted (the wallpaper
+  recovers by itself).
 - Settings live in `%APPDATA%\DynamicEngine\settings.json`.
 
 ## License

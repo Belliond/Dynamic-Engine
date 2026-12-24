@@ -1,4 +1,4 @@
-import { CheckBox, ScrollView } from "std-widgets.slint";
+import { CheckBox, ScrollView, SpinBox } from "std-widgets.slint";
 
 export struct WallpaperRow {
     path: string,
@@ -42,7 +42,7 @@ component PillButton inherits Rectangle {
 export component LibraryWindow inherits Window {
     title: "Dynamic Engine";
     width: 880px;
-    height: 640px;
+    height: 740px;
     background: #0f1115;
     default-font-family: "Segoe UI";
     default-font-size: 14px;
@@ -57,6 +57,14 @@ export component LibraryWindow inherits Window {
     in-out property <bool> paused: false;
     in-out property <bool> island-enabled: true;
     in-out property <bool> autostart: false;
+    in-out property <bool> clock-enabled: true;
+    in-out property <int> clock-position-index: 1;
+    in-out property <[string]> clock-position-labels: ["Top", "Center", "Bottom"];
+    in-out property <int> clock-margin-x: 0;
+    in-out property <int> clock-margin-y: 0;
+    in-out property <bool> clock-24h: true;
+    in-out property <int> clock-dateformat-index: 0;
+    in-out property <[string]> clock-dateformat-labels: ["01 SEP 2026", "27 JANUARY 2025", "27 JANUARY, 2025", "27 JANUARY, 2025."];
 
     callback add-clicked();
     callback select(string);
@@ -65,6 +73,12 @@ export component LibraryWindow inherits Window {
     callback pause-toggled(bool);
     callback island-toggled(bool);
     callback autostart-toggled(bool);
+    callback clock-toggled(bool);
+    callback clock-position-changed(int);
+    callback clock-margin-x-changed(int);
+    callback clock-margin-y-changed(int);
+    callback clock-24h-toggled(bool);
+    callback clock-dateformat-changed(int);
 
     VerticalLayout {
         padding: 26px;
@@ -169,6 +183,65 @@ export component LibraryWindow inherits Window {
                                 PillButton { label: "Remove"; danger: true; width: 78px; height: 30px; clicked => { root.remove(row.path); } }
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // Desktop clock
+        Rectangle {
+            height: 122px;
+            border-radius: 12px;
+            background: #161a21;
+            border-width: 1px;
+            border-color: #232936;
+            VerticalLayout {
+                padding: 14px;
+                spacing: 10px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text { text: "Desktop clock"; color: #cbd5e1; font-size: 13px; font-weight: 600; vertical-alignment: center; width: 108px; }
+                    for label[idx] in root.clock-position-labels : PillButton {
+                        label: label;
+                        accent: idx == root.clock-position-index;
+                        height: 30px;
+                        horizontal-stretch: 1.0;
+                        clicked => { root.clock-position-index = idx; root.clock-position-changed(idx); }
+                    }
+                    PillButton {
+                        label: root.clock-dateformat-labels[root.clock-dateformat-index];
+                        width: 190px;
+                        height: 30px;
+                        clicked => {
+                            root.clock-dateformat-index = root.clock-dateformat-index + 1;
+                            if root.clock-dateformat-index >= root.clock-dateformat-labels.length {
+                                root.clock-dateformat-index = 0;
+                            }
+                            root.clock-dateformat-changed(root.clock-dateformat-index);
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 16px;
+                    CheckBox { text: "Show clock"; checked <=> root.clock-enabled; toggled => { root.clock-toggled(root.clock-enabled); } }
+                    CheckBox { text: "24-hour"; checked <=> root.clock-24h; toggled => { root.clock-24h-toggled(root.clock-24h); } }
+                    Text { text: "Offset X"; color: #8b93a1; font-size: 12px; vertical-alignment: center; }
+                    SpinBox {
+                        width: 118px;
+                        value: root.clock-margin-x;
+                        minimum: -800;
+                        maximum: 800;
+                        step-size: 5;
+                        edited(v) => { root.clock-margin-x = v; root.clock-margin-x-changed(v); }
+                    }
+                    Text { text: "Y"; color: #8b93a1; font-size: 12px; vertical-alignment: center; }
+                    SpinBox {
+                        width: 118px;
+                        value: root.clock-margin-y;
+                        minimum: -500;
+                        maximum: 500;
+                        step-size: 5;
+                        edited(v) => { root.clock-margin-y = v; root.clock-margin-y-changed(v); }
                     }
                 }
             }

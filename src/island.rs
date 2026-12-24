@@ -121,7 +121,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn primary_work_area() -> (i32, i32, i32, i32) {
+pub(crate) fn primary_work_area() -> (i32, i32, i32, i32) {
     unsafe {
         let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let mut mi = MONITORINFO {
