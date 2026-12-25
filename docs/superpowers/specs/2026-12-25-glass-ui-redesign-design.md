@@ -115,7 +115,8 @@ static (repaints only when a property changes, no animation timer):
 
 - Backdrop: static gradient/shape rendering of the selected scene. For
   "My Desktop" it shows a card with the active library wallpaper's name (and the
-  image itself when it is a still image); no fake desktop screenshot.
+  wallpaper's own image when it is a still image, or a one-shot Windows shell
+  thumbnail for videos/GIFs); no fake desktop screenshot.
 - Taskbar strip: follows the HTML rules — hidden when scene is My Desktop, the
   taskbar module is on, mode is Clear and Floating is off; module off = opaque
   fallback bar; otherwise tint = selected tone, alpha = Clear `min(opacity,15)%`,

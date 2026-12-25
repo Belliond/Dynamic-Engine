@@ -25,8 +25,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOZORDER, SW_MINIMIZE, SW_RESTORE,
 };
 
-/// Active still-image path last loaded into the preview (diffed to avoid reloading).
-static STILL_PATH: Mutex<Option<String>> = Mutex::new(None);
+/// Active wallpaper path last turned into a preview image (diffed to avoid reloading).
+static PREVIEW_PATH: Mutex<Option<String>> = Mutex::new(None);
 
 pub fn hwnd_of(window: &slint::Window) -> Option<HWND> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -203,17 +203,6 @@ fn tint_index(tint: [u8; 3]) -> i32 {
         .iter()
         .position(|t| t.0 == tint[0] && t.1 == tint[1] && t.2 == tint[2])
         .unwrap_or(0) as i32
-}
-
-fn is_still_image(path: &str) -> bool {
-    let ext = std::path::Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase());
-    matches!(
-        ext.as_deref(),
-        Some("png") | Some("jpg") | Some("jpeg") | Some("webp") | Some("bmp")
-    )
 }
 
 pub fn create_library(core: Arc<AppCore>) -> anyhow::Result<LibraryWindow> {
@@ -719,22 +708,18 @@ pub fn refresh_library(window: &LibraryWindow, core: &AppCore) {
     let toast = core.toast_text(now).unwrap_or_default();
     set_str(window.get_toast_text(), toast, |v| window.set_toast_text(v));
 
-    // ---- My Desktop still image ----
-    let active = settings.active.clone().filter(|p| is_still_image(p));
-    let mut last = STILL_PATH.lock().unwrap();
+    // ---- My Desktop preview image (one-shot, only while the window is visible) ----
+    // Videos/GIFs use the Windows shell thumbnail; stills use the `image` crate.
+    // Loaded once per active-path change and kept in memory; no timer, no engine work.
+    let active = settings.active.clone();
+    let mut last = PREVIEW_PATH.lock().unwrap();
     if *last != active {
         *last = active.clone();
-        match active.as_deref() {
-            Some(path) => match slint::Image::load_from_path(std::path::Path::new(path)) {
-                Ok(img) => {
-                    window.set_still_image(img);
-                    window.set_still_image_ready(true);
-                }
-                Err(_) => {
-                    window.set_still_image(slint::Image::default());
-                    window.set_still_image_ready(false);
-                }
-            },
+        match active.as_deref().and_then(crate::preview::load) {
+            Some(img) => {
+                window.set_still_image(img);
+                window.set_still_image_ready(true);
+            }
             None => {
                 window.set_still_image(slint::Image::default());
                 window.set_still_image_ready(false);

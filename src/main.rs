@@ -5,6 +5,7 @@ mod clock;
 mod config;
 mod island;
 mod nvidia;
+mod preview;
 mod taskbar;
 mod telemetry;
 mod tray;
