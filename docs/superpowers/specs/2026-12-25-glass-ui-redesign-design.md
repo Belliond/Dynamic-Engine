@@ -42,8 +42,10 @@ or CPU load.
   - Glass-D logo becomes brand mark, window icon and tray icon.
 - Low load: procedural shaders only run while a procedural scene is selected and
   the engine is live; video decode is idle then. Widget windows redraw only when
-  their text changes; visualizer only while enabled. UI preview is static (no
-  animation loop) and refresh stays diff-before-set.
+  their text changes; visualizer only while enabled. The preview stage mirrors
+  the real engine output (live frames) only while the library window is on
+  screen (visible, not minimized, not cloaked, not covered); hidden or minimized
+  it does no preview work at all, and refresh stays diff-before-set.
 
 ## Non-goals
 
@@ -55,7 +57,8 @@ or CPU load.
 ## Anti-goals
 
 - A fake or simulated number anywhere (telemetry, weather, FPS, countdown).
-- Per-frame CPU pixel work for scenes or preview animation.
+- Per-frame CPU pixel work for scenes or preview animation while the library
+  window is hidden, minimized or covered.
 - Network calls or audio meter polling while the related widget is disabled.
 - Elevation/UAC prompts without asking.
 
@@ -110,13 +113,20 @@ or CPU load.
 
 ### 2. Desktop preview stage (inside the window)
 
-A 16:9 stage (max 960 wide) mirrors the current settings with real data; it is
-static (repaints only when a property changes, no animation timer):
+A 16:9 stage (max 960 wide) mirrors the current settings with real data. While
+the library window is on screen (visible, not minimized, not DWM-cloaked and not
+covered), the stage shows the live engine output at ~30 fps; hidden/minimized/
+covered it does no preview work and falls back to static art:
 
-- Backdrop: static gradient/shape rendering of the selected scene. For
-  "My Desktop" it shows a card with the active library wallpaper's name (and the
-  wallpaper's own image when it is a still image, or a one-shot Windows shell
-  thumbnail for videos/GIFs); no fake desktop screenshot.
+- Backdrop: while live, the engine captures the actual presented frame (media
+  blit or procedural scene shader) into a 640×360 offscreen target, reads it
+  back non-blocking, and the UI draws it over the static art. Live capture is
+  gated by `EngineCommand::SetPreview(bool)` and the UI preview timer only runs
+  while on screen, so the hidden window adds zero engine/CPU work. Fallback
+  (engine not presentable, or preview off): static gradient/shape rendering of
+  the selected scene; for "My Desktop" a card with the active library
+  wallpaper's name and the wallpaper's own image when it is a still image, or a
+  one-shot Windows shell thumbnail for videos/GIFs; no fake desktop screenshot.
 - Taskbar strip: follows the HTML rules — hidden when scene is My Desktop, the
   taskbar module is on, mode is Clear and Floating is off; module off = opaque
   fallback bar; otherwise tint = selected tone, alpha = Clear `min(opacity,15)%`,
@@ -362,9 +372,10 @@ its own switch and is not affected).
 1. Notice mode shows the latest app/engine activity (wallpaper change, taskbar
    applied, Explorer restart, profile applied) instead of the HTML demo
    "cargo build --release".
-2. "My Desktop" in the preview is a card with the active library wallpaper name
-   (or still image), not a fake snapshot; the real desktop plays the live
-   library wallpaper.
+2. The preview stage mirrors the real desktop output live (video/GIF motion and
+   procedural scenes) while the library window is on screen; when hidden or the
+   engine is not presentable it falls back to the static scene art / active
+   wallpaper card with a one-shot thumbnail, never a fake snapshot.
 3. Telemetry samples every 5 s (the HTML caption says 5 s; its JS used 3 s), and
    the chart axes auto-scale because real RAM/CPU exceed the simulated ranges.
 4. Wallpaper module off hides our desktop window (Windows wallpaper visible);
@@ -378,7 +389,10 @@ its own switch and is not affected).
 8. Timer starts a fresh 25:00 when Timer is selected; countdown state is not
    persisted across restarts.
 9. Visualizer samples at 10 Hz only while its widget is enabled.
-10. Preview scene art is static (no animation loop) to keep UI CPU at zero.
+10. Preview scene art animates only while the library window is on screen, using
+    the engine's real output; hidden/minimized/covered the engine preview is
+    disabled and the UI timer stops so idle CPU stays at zero. Static art and
+    the one-shot thumbnail are the fallback.
 11. Mond desktop clock stays independent of the new widgets module and profile
     bundles (own switch, not counted in "<n> active"); "clock" in the profile
     bundles means the new Clock & Date widget.

@@ -16,6 +16,18 @@ use windows::Win32::Graphics::Dxgi::*;
 use crate::config::{Fit, Scene};
 use crate::wallpaper::scenes::{hlsl, star_table, SceneConstants};
 
+/// Preview tap resolution: 16:9, small enough that readback and Slint's
+/// software scaling stay cheap, large enough to look sharp in the stage.
+pub const PREVIEW_W: u32 = 640;
+pub const PREVIEW_H: u32 = 360;
+
+/// One finished preview frame, already converted to RGBA8.
+pub struct PreviewFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
 pub enum FrameData<'a> {
     Rgba {
         data: &'a [u8],
@@ -125,6 +137,37 @@ struct DirectStage {
     last_dst: Option<RECT>,
 }
 
+/// Offscreen 16:9 preview target plus its non-blocking readback staging
+/// texture. Created lazily while the library preview is actually visible.
+struct PreviewTap {
+    target: ID3D11Texture2D,
+    staging: ID3D11Texture2D,
+    rtv: ID3D11RenderTargetView,
+    /// Cached media processor for the current input format/size. Rebuilt only
+    /// when the frame format changes, never per frame.
+    media: Option<PreviewMedia>,
+    /// True while a staging copy has been queued but not yet read back.
+    pending: bool,
+}
+
+/// Cached video processor + views for the preview media path. The processor,
+/// input view and output view must all come from the same enumerator.
+struct PreviewMedia {
+    /// (input width, input height, rgb, gpu, stage texture ptr)
+    ///
+    /// For the direct decoder-texture path the last field is `None`: the
+    /// processor and output view only depend on the texture size, and the input
+    /// view is created per frame so the decoder pool is never held alive.
+    key: (u32, u32, bool, bool, Option<usize>),
+    processor: ID3D11VideoProcessor,
+    enumerator: ID3D11VideoProcessorEnumerator,
+    output_view: ID3D11VideoProcessorOutputView,
+    /// Input view for the generic stage texture (CPU frames / GPU copy).
+    stage_input: Option<ID3D11VideoProcessorInputView>,
+    last_src: Option<RECT>,
+    last_dst: Option<RECT>,
+}
+
 /// A decoded frame still in its decoder texture, waiting for the next draw().
 #[derive(Clone)]
 struct GpuSrc {
@@ -133,6 +176,8 @@ struct GpuSrc {
     rect: D3D11_BOX,
     offset: (u32, u32),
     size: (u32, u32),
+    /// Full decoder texture size (may be padded past the visible picture).
+    tex: (u32, u32),
     array_slice: Option<u32>,
 }
 
@@ -173,6 +218,9 @@ pub struct Renderer {
     scene_pipeline: Option<ScenePipeline>,
     /// Cached render target view for the procedural path: (back buffer ptr, view).
     rtv: Option<(usize, ID3D11RenderTargetView)>,
+    /// Offscreen preview target for the library stage; only allocated while
+    /// the UI has asked for preview frames.
+    preview_tap: Option<PreviewTap>,
 }
 
 impl Renderer {
@@ -234,6 +282,7 @@ impl Renderer {
                 direct_disabled: false,
                 scene_pipeline: None,
                 rtv: None,
+                preview_tap: None,
             })
         }
     }
@@ -255,6 +304,11 @@ impl Renderer {
         self.unbind_rtv();
         // A new source gets a fresh chance at the direct path.
         self.direct_disabled = false;
+        // Release cached preview views tied to the old stage texture.
+        if let Some(tap) = self.preview_tap.as_mut() {
+            tap.media = None;
+            tap.pending = false;
+        }
     }
 
     /// Releases the cached procedural render target view. If it was bound to
@@ -437,6 +491,432 @@ impl Renderer {
         self.scene_pipeline.is_some()
     }
 
+    /// Releases the preview tap when the UI no longer needs frames.
+    pub fn drop_preview_tap(&mut self) {
+        self.preview_tap = None;
+    }
+
+    /// Forgets an in-flight readback so a fresh capture can start immediately
+    /// after the preview is re-enabled or the scene changes.
+    pub fn reset_preview_readback(&mut self) {
+        if let Some(tap) = self.preview_tap.as_mut() {
+            tap.pending = false;
+        }
+    }
+
+    /// True while a preview copy has been queued but not yet mapped.
+    pub fn preview_pending(&self) -> bool {
+        self.preview_tap.as_ref().is_some_and(|t| t.pending)
+    }
+
+    fn ensure_preview_tap(&mut self) -> Result<()> {
+        if self.preview_tap.is_some() {
+            return Ok(());
+        }
+        let (w, h) = (PREVIEW_W, PREVIEW_H);
+        unsafe {
+            let target = tex2d(
+                &self.device,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                w,
+                h,
+                D3D11_USAGE_DEFAULT,
+                D3D11_BIND_RENDER_TARGET,
+            )?;
+            let staging = tex2d_staging(&self.device, DXGI_FORMAT_B8G8R8A8_UNORM, w, h)?;
+            let mut rtv = None;
+            self.device
+                .CreateRenderTargetView(&target, None, Some(&mut rtv))
+                .map_err(|e| anyhow!("preview rtv: {e}"))?;
+            let rtv = rtv.ok_or_else(|| anyhow!("no preview rtv"))?;
+            self.preview_tap = Some(PreviewTap {
+                target,
+                staging,
+                rtv,
+                media: None,
+                pending: false,
+            });
+        }
+        Ok(())
+    }
+
+    /// Builds the cached preview media processor for one input format/size.
+    /// The processor, its input view and the preview output view all come
+    /// from one enumerator, as D3D11 requires.
+    fn ensure_preview_media(
+        &mut self,
+        key: (u32, u32, bool, bool, Option<usize>),
+        stage_tex: Option<&ID3D11Texture2D>,
+    ) -> Result<()> {
+        let tap = self.preview_tap.as_ref().unwrap();
+        if tap.media.as_ref().is_some_and(|m| m.key == key) {
+            return Ok(());
+        }
+        let (fw, fh, rgb, _gpu, _ptr) = key;
+        unsafe {
+            let enumerator = self
+                .video
+                .CreateVideoProcessorEnumerator(&D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                    InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                    InputFrameRate: DXGI_RATIONAL { Numerator: 30, Denominator: 1 },
+                    InputWidth: fw,
+                    InputHeight: fh,
+                    OutputFrameRate: DXGI_RATIONAL { Numerator: 30, Denominator: 1 },
+                    OutputWidth: PREVIEW_W,
+                    OutputHeight: PREVIEW_H,
+                    Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+                })
+                .map_err(|e| anyhow!("preview enumerator: {e}"))?;
+            let processor = self.video.CreateVideoProcessor(&enumerator, 0)?;
+            let stream_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                _bitfield: if rgb { 0 } else { 1 << 4 },
+            };
+            self.vctx.VideoProcessorSetStreamColorSpace(&processor, 0, &stream_cs);
+            self.vctx.VideoProcessorSetOutputColorSpace(
+                &processor,
+                &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 },
+            );
+            self.vctx.VideoProcessorSetStreamFrameFormat(
+                &processor,
+                0,
+                D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            );
+            let target = self.preview_tap.as_ref().unwrap().target.clone();
+            let mut output_view = None;
+            self.video
+                .CreateVideoProcessorOutputView(
+                    &target,
+                    &enumerator,
+                    &D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                        ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                            Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                        },
+                    },
+                    Some(&mut output_view),
+                )
+                .map_err(|e| anyhow!("preview output view: {e}"))?;
+            let output_view = output_view.ok_or_else(|| anyhow!("no preview output view"))?;
+            let stage_input = match stage_tex {
+                Some(tex) => {
+                    let mut view = None;
+                    self.video
+                        .CreateVideoProcessorInputView(
+                            tex,
+                            &enumerator,
+                            &D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                                FourCC: 0,
+                                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                                    Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 },
+                                },
+                            },
+                            Some(&mut view),
+                        )
+                        .map_err(|e| anyhow!("preview input view: {e}"))?;
+                    Some(view.ok_or_else(|| anyhow!("no preview input view"))?)
+                }
+                None => None,
+            };
+            self.preview_tap.as_mut().unwrap().media = Some(PreviewMedia {
+                key,
+                processor,
+                enumerator,
+                output_view,
+                stage_input,
+                last_src: None,
+                last_dst: None,
+            });
+        }
+        Ok(())
+    }
+
+    /// Blits the current media frame into the offscreen preview target and
+    /// queues a copy to the staging texture. Does not consume `gpu_src`, so
+    /// the desktop draw for the same frame is unaffected.
+    ///
+    /// Returns `Ok(true)` when a frame was queued, `Ok(false)` when there is
+    /// nothing to capture yet (or the previous readback is still in flight).
+    pub fn capture_media_preview(&mut self) -> Result<bool> {
+        if self.preview_tap.as_ref().is_some_and(|t| t.pending) {
+            return Ok(false);
+        }
+        if self.stage.is_none() && self.gpu_src.is_none() {
+            return Ok(false);
+        }
+        self.ensure_preview_tap()?;
+        // The blit only writes its destination rect (Fit/Center letterbox), so
+        // clear the target first to avoid leaving stale pixels around it.
+        let rtv = self.preview_tap.as_ref().unwrap().rtv.clone();
+        unsafe {
+            self.ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+        }
+        // Gather everything needed before the mutable calls below so no
+        // borrow of `self` crosses them.
+        enum Input {
+            Direct {
+                texture: ID3D11Texture2D,
+                slice: u32,
+                size: (u32, u32),
+                tex: (u32, u32),
+                offset: (u32, u32),
+            },
+            Stage {
+                input_view: ID3D11VideoProcessorInputView,
+                frame: (u32, u32),
+                rgb: bool,
+                gpu: bool,
+                tex_ptr: usize,
+            },
+        }
+        let input = if let Some(gpu) = self.gpu_src.as_ref() {
+            if let Some(slice) = gpu.array_slice.filter(|_| self.direct.is_some()) {
+                Input::Direct {
+                    texture: gpu.texture.clone(),
+                    slice,
+                    size: gpu.size,
+                    tex: gpu.tex,
+                    offset: gpu.offset,
+                }
+            } else if let Some(stage) = self.stage.as_ref() {
+                Input::Stage {
+                    input_view: stage.input_view.clone(),
+                    frame: stage.frame,
+                    rgb: stage.rgb,
+                    gpu: stage.gpu,
+                    tex_ptr: stage.input.as_raw() as usize,
+                }
+            } else {
+                return Ok(false);
+            }
+        } else if let Some(stage) = self.stage.as_ref() {
+            Input::Stage {
+                input_view: stage.input_view.clone(),
+                frame: stage.frame,
+                rgb: stage.rgb,
+                gpu: stage.gpu,
+                tex_ptr: stage.input.as_raw() as usize,
+            }
+        } else {
+            return Ok(false);
+        };
+        match input {
+            Input::Direct { texture, slice, size, tex, offset } => {
+                // Key on the full decoder texture size: the processor's input
+                // rect is in texture coordinates. The input view is created
+                // per frame so a decoder pool texture is never kept alive.
+                let key = (tex.0, tex.1, false, true, None);
+                self.ensure_preview_media(key, None)?;
+                let media = self.preview_tap.as_ref().unwrap().media.as_ref().unwrap();
+                let processor = media.processor.clone();
+                let enumerator = media.enumerator.clone();
+                let output_view = media.output_view.clone();
+                let input_view = self.direct_input_view(&texture, slice, &enumerator)?;
+                let blit = layout(
+                    self.fit,
+                    (PREVIEW_W as i32, PREVIEW_H as i32),
+                    (size.0 as i32, size.1 as i32),
+                );
+                let src = RECT {
+                    left: offset.0 as i32 + blit.src.x,
+                    top: offset.1 as i32 + blit.src.y,
+                    right: offset.0 as i32 + blit.src.x + blit.src.w,
+                    bottom: offset.1 as i32 + blit.src.y + blit.src.h,
+                };
+                let dst = to_rect(blit.dst);
+                unsafe {
+                    self.set_preview_rects(&processor, src, dst);
+                    let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                        Enable: true.into(),
+                        OutputIndex: 0,
+                        InputFrameOrField: 0,
+                        pInputSurface: ManuallyDrop::new(Some(input_view)),
+                        ..Default::default()
+                    };
+                    let result = self.vctx.VideoProcessorBlt(
+                        &processor,
+                        &output_view,
+                        0,
+                        std::slice::from_ref(&stream),
+                    );
+                    ManuallyDrop::drop(&mut stream.pInputSurface);
+                    result?;
+                    self.copy_preview_to_staging();
+                }
+                Ok(true)
+            }
+            Input::Stage { input_view, frame, rgb, gpu, tex_ptr } => {
+                let key = (frame.0, frame.1, rgb, gpu, Some(tex_ptr));
+                let stage_tex = self.stage.as_ref().map(|s| s.input.clone());
+                let view_matches = self
+                    .preview_tap
+                    .as_ref()
+                    .and_then(|t| t.media.as_ref())
+                    .is_some_and(|m| m.key == key);
+                if !view_matches {
+                    self.ensure_preview_media(key, stage_tex.as_ref())?;
+                }
+                let media = self.preview_tap.as_ref().unwrap().media.as_ref().unwrap();
+                let processor = media.processor.clone();
+                let output_view = media.output_view.clone();
+                let input_view = media.stage_input.clone().unwrap_or(input_view);
+                let blit = layout(
+                    self.fit,
+                    (PREVIEW_W as i32, PREVIEW_H as i32),
+                    (frame.0 as i32, frame.1 as i32),
+                );
+                let src = to_rect(blit.src);
+                let dst = to_rect(blit.dst);
+                unsafe {
+                    self.set_preview_rects(&processor, src, dst);
+                    let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                        Enable: true.into(),
+                        OutputIndex: 0,
+                        InputFrameOrField: 0,
+                        pInputSurface: ManuallyDrop::new(Some(input_view)),
+                        ..Default::default()
+                    };
+                    let result = self.vctx.VideoProcessorBlt(
+                        &processor,
+                        &output_view,
+                        0,
+                        std::slice::from_ref(&stream),
+                    );
+                    ManuallyDrop::drop(&mut stream.pInputSurface);
+                    result?;
+                    self.copy_preview_to_staging();
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    unsafe fn set_preview_rects(
+        &mut self,
+        processor: &ID3D11VideoProcessor,
+        src: RECT,
+        dst: RECT,
+    ) {
+        let Some(media) = self.preview_tap.as_mut().and_then(|t| t.media.as_mut()) else {
+            return;
+        };
+        if media.last_src != Some(src) {
+            self.vctx
+                .VideoProcessorSetStreamSourceRect(processor, 0, true, Some(&src));
+            media.last_src = Some(src);
+        }
+        if media.last_dst != Some(dst) {
+            self.vctx
+                .VideoProcessorSetStreamDestRect(processor, 0, true, Some(&dst));
+            media.last_dst = Some(dst);
+        }
+    }
+
+    /// Renders the active procedural scene into the offscreen preview target.
+    /// Uses its own shader bindings and restores the desktop RTV cache after.
+    pub fn capture_scene_preview(&mut self, c: SceneConstants) -> Result<bool> {
+        if self.preview_tap.as_ref().is_some_and(|t| t.pending) {
+            return Ok(false);
+        }
+        self.ensure_preview_tap()?;
+        let Some(p) = self.scene_pipeline.as_ref() else {
+            return Err(anyhow!("no scene pipeline"));
+        };
+        let (vs, ps, cb, stars) = (p.vs.clone(), p.ps.clone(), p.cb.clone(), p.stars.clone());
+        let rtv = self.preview_tap.as_ref().unwrap().rtv.clone();
+        unsafe {
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            self.ctx.Map(&cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut map))?;
+            std::ptr::copy_nonoverlapping(
+                &c as *const SceneConstants as *const u8,
+                map.pData as *mut u8,
+                std::mem::size_of::<SceneConstants>(),
+            );
+            self.ctx.Unmap(&cb, 0);
+            self.ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
+            self.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: PREVIEW_W as f32,
+                Height: PREVIEW_H as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]));
+            self.ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.ctx.VSSetShader(&vs, None);
+            self.ctx.PSSetShader(&ps, None);
+            self.ctx.PSSetConstantBuffers(0, Some(&[Some(cb)]));
+            if let Some(stars) = stars {
+                self.ctx.PSSetConstantBuffers(1, Some(&[Some(stars)]));
+            }
+            self.ctx.Draw(3, 0);
+            // The next desktop draw_scene() binds its own cached back-buffer
+            // RTV, so the cache stays valid; just drop our preview binding.
+            self.ctx.OMSetRenderTargets(None::<&[Option<ID3D11RenderTargetView>]>, None);
+            self.copy_preview_to_staging();
+        }
+        Ok(true)
+    }
+
+    /// Queues the preview target -> staging copy unless a readback is already
+    /// pending. The map in `take_preview_into` clears `pending`.
+    unsafe fn copy_preview_to_staging(&mut self) {
+        let Some(tap) = self.preview_tap.as_mut() else {
+            return;
+        };
+        if tap.pending {
+            return;
+        }
+        self.ctx.CopyResource(&tap.staging, &tap.target);
+        tap.pending = true;
+    }
+
+    /// Non-blocking readback of the newest staged preview frame into `out`
+    /// (RGBA8). Returns false while the GPU has not finished the copy, so the
+    /// caller keeps the previous image without stalling the engine thread.
+    pub fn take_preview_into(&mut self, out: &mut Vec<u8>) -> bool {
+        let Some(tap) = self.preview_tap.as_mut() else {
+            return false;
+        };
+        if !tap.pending {
+            return false;
+        }
+        unsafe {
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            let res = self.ctx.Map(
+                &tap.staging,
+                0,
+                D3D11_MAP_READ,
+                D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                Some(&mut map),
+            );
+            if res.is_err() {
+                return false;
+            }
+            let pitch = map.RowPitch as usize;
+            let base = map.pData as *const u8;
+            let row_bytes = (PREVIEW_W * 4) as usize;
+            let total = row_bytes * PREVIEW_H as usize;
+            if out.len() != total {
+                out.resize(total, 0);
+            }
+            for y in 0..PREVIEW_H as usize {
+                let row = std::slice::from_raw_parts(base.add(y * pitch), row_bytes);
+                let dst = &mut out[y * row_bytes..(y + 1) * row_bytes];
+                for (src, px) in row.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                    // BGRA -> RGBA, force opaque alpha.
+                    px[0] = src[2];
+                    px[1] = src[1];
+                    px[2] = src[0];
+                    px[3] = 255;
+                }
+            }
+            self.ctx.Unmap(&tap.staging, 0);
+            tap.pending = false;
+            true
+        }
+    }
+
     /// Uploads a decoded frame, rebuilding the pipeline when the frame size changes.
     pub fn upload(&mut self, frame: &FrameData) -> Result<()> {
         if let FrameData::Gpu { texture, slice, x, y, width, height, tex_width, tex_height, array_slice } = frame {
@@ -453,6 +933,7 @@ impl Renderer {
                 },
                 offset: (*x, *y),
                 size: (*width, *height),
+                tex: (*tex_width, *tex_height),
                 array_slice: *array_slice,
             };
             if !self.direct_disabled {
@@ -891,6 +1372,32 @@ fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
 fn blob_text(blob: &ID3DBlob) -> String {
     let bytes = blob_bytes(blob);
     String::from_utf8_lossy(bytes).trim_end_matches('\0').trim().to_string()
+}
+
+/// Staging texture for GPU -> CPU readback (no bind flags, CPU read access).
+unsafe fn tex2d_staging(
+    device: &ID3D11Device,
+    format: DXGI_FORMAT,
+    w: u32,
+    h: u32,
+) -> Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        MiscFlags: 0,
+    };
+    let mut tex = None;
+    device
+        .CreateTexture2D(&desc, None, Some(&mut tex))
+        .map_err(|e| anyhow!("staging texture {w}x{h}: {e}"))?;
+    tex.ok_or_else(|| anyhow!("no staging texture"))
 }
 
 unsafe fn tex2d(

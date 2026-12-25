@@ -11,22 +11,29 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use windows::core::{w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HWND, SYSTEMTIME};
+use windows::Win32::Foundation::{HWND, POINT, RECT, SYSTEMTIME};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR,
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, SetForegroundWindow, SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_MINIMIZE, SW_RESTORE,
+    GetAncestor, GetClientRect, GetWindowRect, IsIconic, IsWindowVisible, SetForegroundWindow,
+    SetWindowPos, ShowWindow, WindowFromPoint, GA_ROOT, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_MINIMIZE, SW_RESTORE,
 };
 
 /// Active wallpaper path last turned into a preview image (diffed to avoid reloading).
 static PREVIEW_PATH: Mutex<Option<String>> = Mutex::new(None);
+
+/// Last live-preview generation pushed into the Slint image. The engine bumps
+/// its generation on every published frame and on clear, so equal values mean
+/// there is nothing new to copy.
+static PREVIEW_SEQ: Mutex<u64> = Mutex::new(0);
 
 pub fn hwnd_of(window: &slint::Window) -> Option<HWND> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -35,6 +42,89 @@ pub fn hwnd_of(window: &slint::Window) -> Option<HWND> {
     match raw.as_raw() {
         RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut std::ffi::c_void)),
         _ => None,
+    }
+}
+
+/// True when the library window is actually on screen and not covered:
+/// visible, not minimized, not DWM-cloaked, and the top-level window at its
+/// client center is the library itself. Used to gate the live preview so a
+/// hidden/minimized/occluded window does no engine or UI preview work.
+pub fn on_screen(window: &LibraryWindow) -> bool {
+    let Some(hwnd) = hwnd_of(&window.window()) else {
+        return false;
+    };
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return false;
+        }
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return false;
+        }
+        let mut rect = RECT::default();
+        if GetClientRect(hwnd, &mut rect).is_err()
+            || rect.right <= rect.left
+            || rect.bottom <= rect.top
+        {
+            return false;
+        }
+        let mut pt = POINT {
+            x: rect.left + (rect.right - rect.left) / 2,
+            y: rect.top + (rect.bottom - rect.top) / 2,
+        };
+        if !ClientToScreen(hwnd, &mut pt).as_bool() {
+            return false;
+        }
+        let top = WindowFromPoint(pt);
+        if top.0.is_null() {
+            return false;
+        }
+        GetAncestor(top, GA_ROOT) == hwnd
+    }
+}
+
+/// Pushes the newest engine preview frame into the Slint image, but only when
+/// the engine published a new generation (frame or clear). Called from the
+/// preview timer while the window is on screen; does nothing otherwise.
+pub fn refresh_preview(window: &LibraryWindow, core: &AppCore) {
+    let (seq, image) = {
+        let state = core.engine.preview.lock().unwrap();
+        let seq = state.seq;
+        if seq == *PREVIEW_SEQ.lock().unwrap() {
+            return;
+        }
+        let image = state.frame.as_ref().and_then(|f| {
+            let expected = (f.width as usize) * (f.height as usize) * 4;
+            if f.width == 0 || f.height == 0 || f.rgba.len() != expected {
+                return None;
+            }
+            let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                &f.rgba,
+                f.width,
+                f.height,
+            );
+            Some(slint::Image::from_rgba8(buf))
+        });
+        (seq, image)
+    };
+    *PREVIEW_SEQ.lock().unwrap() = seq;
+    match image {
+        Some(img) => {
+            window.set_preview_image(img);
+            window.set_preview_ready(true);
+        }
+        None => {
+            window.set_preview_image(slint::Image::default());
+            window.set_preview_ready(false);
+        }
     }
 }
 

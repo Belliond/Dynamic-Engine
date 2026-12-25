@@ -130,6 +130,11 @@ export component LibraryWindow inherits Window {
     in-out property <image> still-image;
     in-out property <bool> still-image-ready: false;
 
+    // Live preview frame from the engine (only while the stage is on screen).
+    // Drawn above the static scene art and below the stage overlays.
+    in-out property <image> preview-image;
+    in-out property <bool> preview-ready: false;
+
     // ---- UI-only state ----
     in-out property <int> tab: 0;
 
@@ -605,6 +610,16 @@ export component LibraryWindow inherits Window {
                                     border-radius: 1px;
                                     background: #FFFFFF73;
                                 }
+                            }
+
+                            // Live preview frame (engine readback, 640x360 RGBA).
+                            // Covers the static art while frames are arriving;
+                            // hidden automatically when the engine has none.
+                            if root.preview-ready : Image {
+                                width: parent.width;
+                                height: parent.height;
+                                source: root.preview-image;
+                                image-fit: cover;
                             }
 
                             // Taskbar strip

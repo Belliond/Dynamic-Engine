@@ -639,6 +639,7 @@ mod tests {
             tx,
             status: Arc::new(Mutex::new(EngineStatus::Stopped)),
             perf: Arc::new(Mutex::new(PerfInfo::default())),
+            preview: Arc::new(Mutex::new(crate::wallpaper::PreviewState::default())),
             join: Mutex::new(None),
         };
         let core = AppCore::new(settings, engine);

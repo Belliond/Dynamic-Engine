@@ -48,14 +48,39 @@ pub enum EngineCommand {
     SetModuleWallpaper(bool),
     SetSceneConfig { scene: Scene, speed: f32, blur: i32, fps: i32 },
     SetPauseOnFullscreen(bool),
+    /// Library stage wants live preview frames (true only while it is on
+    /// screen and showing the stage). No effect on the desktop present path.
+    SetPreview(bool),
     Shutdown,
+}
+
+/// Shared live-preview slot: the newest RGBA frame published by the engine
+/// while the library stage is on screen, plus a generation counter so the UI
+/// only copies the pixels when a new frame actually arrived.
+#[derive(Default)]
+pub struct PreviewState {
+    pub frame: Option<renderer::PreviewFrame>,
+    pub seq: u64,
 }
 
 pub struct EngineHandle {
     pub tx: Sender<EngineCommand>,
     pub status: Arc<Mutex<EngineStatus>>,
     pub perf: Arc<Mutex<PerfInfo>>,
+    /// Newest live preview frame (RGBA8), published by the engine only while
+    /// `SetPreview(true)` is active. Read by the UI refresh loop.
+    pub preview: Arc<Mutex<PreviewState>>,
     pub join: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+/// How often the live preview is refreshed while the library stage is on
+/// screen. Only runs while `SetPreview(true)` is active; hidden windows do no
+/// preview work at all.
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(33);
+
+/// Whether the preview capture slot is due. A `None` deadline means "now".
+fn preview_capture_due(on: bool, now: Instant, next: Option<Instant>) -> bool {
+    on && next.is_none_or(|due| now >= due)
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -159,10 +184,29 @@ struct Engine {
     fps: f32,
     pause_on_fullscreen: bool,
     window_shown: bool,
+    /// True while the library stage is visible and wants live preview frames.
+    preview_on: bool,
+    /// True once a live frame has been published since preview was enabled or
+    /// cleared. Keeps a still image from being captured again every tick after
+    /// the UI has taken its frame.
+    preview_live: bool,
+    /// True until the first preview frame is captured after preview is enabled
+    /// (or cleared). Static images only upload once, so without this a preview
+    /// enabled later would never get its frame.
+    preview_armed: bool,
+    /// Last published preview frame, for the UI refresh loop.
+    preview: Arc<Mutex<PreviewState>>,
+    /// Earliest time of the next preview capture while the stage is visible.
+    next_preview_due: Option<Instant>,
 }
 
 impl Engine {
-    fn new(status: Arc<Mutex<EngineStatus>>, perf: Arc<Mutex<PerfInfo>>, settings: &Settings) -> Self {
+    fn new(
+        status: Arc<Mutex<EngineStatus>>,
+        perf: Arc<Mutex<PerfInfo>>,
+        preview: Arc<Mutex<PreviewState>>,
+        settings: &Settings,
+    ) -> Self {
         Self {
             status,
             perf,
@@ -192,6 +236,142 @@ impl Engine {
             fps: 0.0,
             pause_on_fullscreen: settings.pause_on_fullscreen,
             window_shown: false,
+            preview_on: false,
+            preview_live: false,
+            preview_armed: false,
+            preview,
+            next_preview_due: None,
+        }
+    }
+
+    /// Publishes `None` (or a frame) and bumps the generation counter only when
+    /// the UI has something new to read.
+    fn publish_preview_clear(&mut self) {
+        if let Ok(mut guard) = self.preview.lock() {
+            if guard.frame.take().is_some() || self.preview_live {
+                guard.seq = guard.seq.wrapping_add(1);
+            }
+        }
+        self.preview_live = false;
+    }
+
+    /// Clears the live preview: the UI falls back to static art/thumbnail and
+    /// the next capture starts immediately when preview becomes available again.
+    fn clear_preview(&mut self) {
+        self.next_preview_due = None;
+        self.preview_armed = self.preview_on;
+        if let Some(r) = self.renderer.as_mut() {
+            r.reset_preview_readback();
+        }
+        self.publish_preview_clear();
+    }
+
+    /// Drops a published or in-flight preview when nothing is being presented
+    /// so the UI falls back to its static art/thumbnail.
+    fn clear_stale_preview(&mut self) {
+        let stale = self.preview_live
+            || self.renderer.as_ref().is_some_and(|r| r.preview_pending());
+        if self.preview_on && stale {
+            self.clear_preview();
+        }
+    }
+
+    /// True when a new preview frame should be captured on this tick.
+    fn preview_due(&self, now: Instant) -> bool {
+        preview_capture_due(self.preview_on, now, self.next_preview_due)
+    }
+
+    /// True when the active media source keeps producing frames (video/GIF).
+    /// Static images only need one capture after they change.
+    fn media_animates(&self) -> bool {
+        self.source.as_ref().is_some_and(|s| s.next_due().is_some())
+    }
+
+    /// Collects a finished readback into the shared preview slot (non-blocking).
+    /// Called on every presentable tick so a pending copy can never stall
+    /// future captures.
+    fn poll_preview(&mut self) {
+        if !self.preview_on {
+            return;
+        }
+        let Some(r) = self.renderer.as_mut() else {
+            return;
+        };
+        if !r.preview_pending() {
+            return;
+        }
+        let Ok(mut guard) = self.preview.lock() else {
+            return;
+        };
+        let frame = guard.frame.get_or_insert_with(|| renderer::PreviewFrame {
+            width: renderer::PREVIEW_W,
+            height: renderer::PREVIEW_H,
+            rgba: Vec::new(),
+        });
+        if r.take_preview_into(&mut frame.rgba) {
+            frame.width = renderer::PREVIEW_W;
+            frame.height = renderer::PREVIEW_H;
+            guard.seq = guard.seq.wrapping_add(1);
+            self.preview_live = true;
+        }
+    }
+
+    /// Captures the current media frame into the preview target. Must run
+    /// before `renderer.draw()` on the direct video path, because `draw()`
+    /// takes the decoder texture; the desktop present is unaffected.
+    fn capture_media_preview(&mut self, now: Instant) {
+        if !self.preview_due(now) {
+            return;
+        }
+        let Some(r) = self.renderer.as_mut() else {
+            return;
+        };
+        let result = r.capture_media_preview();
+        match result {
+            Ok(true) => {
+                self.preview_armed = false;
+                // Animated media is re-captured on a fixed cadence; a still
+                // image needs no further capture until its content changes.
+                self.next_preview_due =
+                    if self.media_animates() { Some(now + PREVIEW_INTERVAL) } else { None };
+            }
+            // Nothing to capture yet (or a readback is in flight): keep the
+            // preview armed and retry on the next preview slot.
+            Ok(false) => {
+                self.preview_armed = true;
+                self.next_preview_due = Some(now + PREVIEW_INTERVAL);
+            }
+            Err(e) => {
+                eprintln!("preview: {e}");
+                self.preview_armed = true;
+                self.next_preview_due = Some(now + PREVIEW_INTERVAL);
+            }
+        }
+    }
+
+    /// Captures the current procedural scene into the preview target. Runs
+    /// after the desktop frame was already presented; only while visible.
+    fn capture_scene_preview(&mut self, c: SceneConstants, now: Instant) {
+        if !self.preview_due(now) {
+            return;
+        }
+        let Some(r) = self.renderer.as_mut() else {
+            return;
+        };
+        let result = r.capture_scene_preview(c);
+        match result {
+            Ok(true) => {
+                self.preview_armed = false;
+                self.next_preview_due = Some(now + PREVIEW_INTERVAL);
+            }
+            // Readback still in flight: try again on the next preview slot.
+            Ok(false) => {
+                self.next_preview_due = Some(now + PREVIEW_INTERVAL);
+            }
+            Err(e) => {
+                eprintln!("preview: {e}");
+                self.next_preview_due = Some(now + PREVIEW_INTERVAL);
+            }
         }
     }
 
@@ -282,7 +462,13 @@ impl Engine {
             Ok(r)
         });
         match built {
-            Ok(r) => self.renderer = Some(r),
+            Ok(r) => {
+                self.renderer = Some(r);
+                // Fresh renderer: the first preview capture must start from
+                // scratch instead of waiting for the old deadline.
+                self.preview_armed = self.preview_on;
+                self.next_preview_due = None;
+            }
             Err(e) => {
                 let _ = unsafe { DestroyWindow(hwnd) };
                 self.hwnd = None;
@@ -351,6 +537,9 @@ impl Engine {
         if let Some(r) = &mut self.renderer {
             r.clear();
         }
+        // The stage content changed: drop the stale preview frame and let the
+        // next capture start immediately.
+        self.clear_preview();
         let Some(device) = self.renderer.as_ref().map(|r| r.device().clone()) else {
             self.last_error = Some("renderer unavailable".into());
             self.refresh_status();
@@ -385,6 +574,7 @@ impl Engine {
                 if let Some(r) = &mut self.renderer {
                     r.clear();
                 }
+                self.clear_preview();
                 self.last_error = None;
                 self.dirty = true;
                 self.refresh_status();
@@ -417,6 +607,10 @@ impl Engine {
             self.fps_count = 0;
             self.fps_window = Instant::now();
             self.fps = 0.0;
+            // Nothing is being presented, so there is no live frame to show:
+            // the UI falls back to its static art/thumbnail. Also drop a queued
+            // readback so a stale frame cannot be published after resuming.
+            self.clear_stale_preview();
             return;
         }
         if !self.window_shown {
@@ -425,11 +619,14 @@ impl Engine {
                 self.window_shown = true;
             }
         }
+        // Collect any finished readback before capturing the next one, so a
+        // pending copy never stalls future preview frames.
+        self.poll_preview();
         if !scene_uses_media(self.scene) {
             self.tick_procedural();
-            return;
+        } else {
+            self.tick_media();
         }
-        self.tick_media();
     }
 
     fn tick_procedural(&mut self) {
@@ -450,7 +647,8 @@ impl Engine {
                         ref_h: 540.0,
                         ..Default::default()
                     };
-                    r.draw_scene(c)
+                    let result = r.draw_scene(c);
+                    (result, Some(c))
                 }
                 // No compiled pipeline (renderer not built or shader compile failed):
                 // never report frames that were not drawn.
@@ -464,6 +662,7 @@ impl Engine {
                     return;
                 }
             };
+            let (result, scene_c) = result;
             let draw_ms = t0.elapsed().as_secs_f32() * 1000.0;
             self.next_scene_due = Some(now + frame_interval(self.frame_limit));
             match result {
@@ -489,6 +688,9 @@ impl Engine {
                         procedural: true,
                         paused: false,
                     });
+                    if let Some(c) = scene_c {
+                        self.capture_scene_preview(c, now);
+                    }
                 }
                 Err(e) => {
                     // A failed Present is not a presented frame: report no
@@ -559,23 +761,32 @@ impl Engine {
             self.last_error = None;
             self.refresh_status();
         }
-        if uploaded || self.dirty {
-            if let Some(renderer) = self.renderer.as_mut() {
-                match renderer.draw() {
-                    Ok(()) => {
-                        // A transient present error is over once a frame lands.
-                        if self.last_error.as_deref().is_some_and(|e| e.starts_with("present:")) {
-                            self.last_error = None;
+        let need_draw = uploaded || self.dirty;
+        if need_draw || self.preview_armed {
+            let now = Instant::now();
+            // The preview capture must happen before draw(): the direct video
+            // path moves the decoder texture into the present call.
+            if self.preview_on {
+                self.capture_media_preview(now);
+            }
+            if need_draw {
+                if let Some(renderer) = self.renderer.as_mut() {
+                    match renderer.draw() {
+                        Ok(()) => {
+                            // A transient present error is over once a frame lands.
+                            if self.last_error.as_deref().is_some_and(|e| e.starts_with("present:")) {
+                                self.last_error = None;
+                                self.refresh_status();
+                            }
+                        }
+                        Err(e) => {
+                            self.last_error = Some(format!("present: {e}"));
                             self.refresh_status();
                         }
                     }
-                    Err(e) => {
-                        self.last_error = Some(format!("present: {e}"));
-                        self.refresh_status();
-                    }
                 }
+                self.dirty = false;
             }
-            self.dirty = false;
         }
         self.set_perf(PerfInfo {
             fps: 0.0,
@@ -637,6 +848,9 @@ impl Engine {
                     self.frame_ms_ema = 0.0;
                     self.fps_window = Instant::now();
                     self.last_error = None;
+                    // A new scene must not keep showing the previous scene's
+                    // live preview: drop it and capture the new one right away.
+                    self.clear_preview();
                     if let Some(r) = &mut self.renderer {
                         if let Err(e) = r.set_scene(scene) {
                             eprintln!("scene: {e}");
@@ -689,6 +903,24 @@ impl Engine {
                     self.dirty = true;
                 }
             }
+            EngineCommand::SetPreview(on) => {
+                if on {
+                    if !self.preview_on {
+                        self.preview_on = true;
+                        self.preview_armed = true;
+                        self.next_preview_due = Some(Instant::now());
+                    }
+                } else if self.preview_on {
+                    self.preview_on = false;
+                    self.preview_armed = false;
+                    self.next_preview_due = None;
+                    self.publish_preview_clear();
+                    if let Some(r) = self.renderer.as_mut() {
+                        r.reset_preview_readback();
+                        r.drop_preview_tap();
+                    }
+                }
+            }
             EngineCommand::Shutdown => return false,
         }
         true
@@ -726,14 +958,16 @@ pub fn start(settings: &Settings) -> EngineHandle {
     let (tx, rx) = std::sync::mpsc::channel::<EngineCommand>();
     let status = Arc::new(Mutex::new(EngineStatus::Stopped));
     let perf = Arc::new(Mutex::new(PerfInfo::default()));
+    let preview = Arc::new(Mutex::new(PreviewState::default()));
     let status_clone = status.clone();
     let perf_clone = perf.clone();
+    let preview_clone = preview.clone();
     let initial = settings.clone();
     let join = std::thread::Builder::new()
         .name("wallpaper-engine".into())
-        .spawn(move || engine_main(rx, initial, status_clone, perf_clone))
+        .spawn(move || engine_main(rx, initial, status_clone, perf_clone, preview_clone))
         .expect("spawn engine thread");
-    EngineHandle { tx, status, perf, join: Mutex::new(Some(join)) }
+    EngineHandle { tx, status, perf, preview, join: Mutex::new(Some(join)) }
 }
 
 fn engine_main(
@@ -741,8 +975,9 @@ fn engine_main(
     settings: Settings,
     status: Arc<Mutex<EngineStatus>>,
     perf: Arc<Mutex<PerfInfo>>,
+    preview: Arc<Mutex<PreviewState>>,
 ) {
-    let mut engine = Engine::new(status, perf, &settings);
+    let mut engine = Engine::new(status, perf, preview, &settings);
     engine.active_path = settings.active.clone();
 
     loop {
@@ -791,6 +1026,17 @@ fn engine_main(
         } else {
             Duration::from_millis(50)
         };
+        // While a preview capture is armed (first frame, or retrying after a
+        // still image was enabled), wake when its slot is due. A deadline in
+        // the past is left to the scene/source schedule so this can never spin.
+        let sleep_for = if engine.preview_on && engine.presentable() && engine.preview_armed {
+            match engine.next_preview_due {
+                Some(due) if due > now => sleep_for.min(due.saturating_duration_since(now)),
+                _ => sleep_for,
+            }
+        } else {
+            sleep_for
+        };
         std::thread::sleep(sleep_for.min(Duration::from_millis(50)));
     }
 
@@ -818,7 +1064,8 @@ mod tests {
     fn test_engine(settings: &Settings) -> Engine {
         let status = Arc::new(Mutex::new(EngineStatus::Stopped));
         let perf = Arc::new(Mutex::new(PerfInfo::default()));
-        Engine::new(status, perf, settings)
+        let preview = Arc::new(Mutex::new(PreviewState::default()));
+        Engine::new(status, perf, preview, settings)
     }
 
     #[test]
@@ -963,6 +1210,80 @@ mod tests {
     }
 
     #[test]
+    fn preview_capture_is_gated_by_flag_and_deadline() {
+        let now = Instant::now();
+        let past = now - Duration::from_millis(1);
+        let future = now + Duration::from_millis(100);
+        // Off: never due, regardless of the deadline.
+        assert!(!preview_capture_due(false, now, None));
+        assert!(!preview_capture_due(false, now, Some(past)));
+        // On with no deadline: due immediately (first capture after enabling).
+        assert!(preview_capture_due(true, now, None));
+        assert!(preview_capture_due(true, now, Some(past)));
+        assert!(!preview_capture_due(true, now, Some(future)));
+    }
+
+    #[test]
+    fn set_preview_toggles_and_clears_shared_frame() {
+        let s = Settings::default();
+        let mut e = test_engine(&s);
+        let preview = e.preview.clone();
+        // Publish a frame to simulate a live preview.
+        {
+            let mut guard = preview.lock().unwrap();
+            guard.frame = Some(renderer::PreviewFrame {
+                width: renderer::PREVIEW_W,
+                height: renderer::PREVIEW_H,
+                rgba: vec![0; (renderer::PREVIEW_W * renderer::PREVIEW_H * 4) as usize],
+            });
+            guard.seq = 7;
+        }
+        e.preview_live = true;
+
+        // Enabling arms the first capture immediately.
+        e.handle(EngineCommand::SetPreview(true));
+        assert!(e.preview_on);
+        assert!(e.preview_armed);
+        assert!(e.next_preview_due.is_some());
+        // Already on: no-op, does not reset the schedule.
+        let due = e.next_preview_due;
+        e.handle(EngineCommand::SetPreview(true));
+        assert_eq!(e.next_preview_due, due);
+
+        // Disabling clears the shared frame and bumps the generation so the UI
+        // falls back to static art, and stops all preview scheduling.
+        e.handle(EngineCommand::SetPreview(false));
+        assert!(!e.preview_on);
+        assert!(!e.preview_armed);
+        assert!(e.next_preview_due.is_none());
+        let guard = preview.lock().unwrap();
+        assert!(guard.frame.is_none());
+        assert_eq!(guard.seq, 8);
+        drop(guard);
+        assert!(!e.preview_live);
+    }
+
+    #[test]
+    fn preview_clears_when_nothing_presentable() {
+        let s = Settings::default();
+        let mut e = test_engine(&s);
+        e.active_path = Some("C:\\wallpapers\\a.mp4".into());
+        e.handle(EngineCommand::SetPreview(true));
+        e.preview_live = true;
+        e.preview.lock().unwrap().frame = Some(renderer::PreviewFrame {
+            width: renderer::PREVIEW_W,
+            height: renderer::PREVIEW_H,
+            rgba: vec![0; 16],
+        });
+        e.paused = true;
+        e.clear_stale_preview();
+        assert!(!e.preview_live);
+        assert!(e.preview.lock().unwrap().frame.is_none());
+        // Still armed so the next capture happens right after resuming.
+        assert!(e.preview_armed);
+    }
+
+    #[test]
     fn scene_switch_stops_media_and_keeps_active_path() {
         let s = Settings::default();
         let mut e = test_engine(&s);
@@ -998,9 +1319,15 @@ mod tests {
             tx,
             status: Arc::new(Mutex::new(EngineStatus::Stopped)),
             perf: Arc::new(Mutex::new(PerfInfo::default())),
+            preview: Arc::new(Mutex::new(PreviewState::default())),
             join: Mutex::new(None),
         };
-        let e = Engine::new(handle.status.clone(), handle.perf.clone(), &Settings::default());
+        let e = Engine::new(
+            handle.status.clone(),
+            handle.perf.clone(),
+            handle.preview.clone(),
+            &Settings::default(),
+        );
         let info = PerfInfo { fps: 59.5, frame_ms: 1.25, procedural: true, paused: false };
         e.set_perf(info);
         assert_eq!(*handle.perf.lock().unwrap(), info);

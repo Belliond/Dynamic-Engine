@@ -86,9 +86,13 @@ fn run() -> anyhow::Result<()> {
     }
 
     let timer = Timer::default();
+    let preview_timer = Timer::default();
     let lib_weak = library.as_weak();
     let timer_core = core.clone();
+    let preview_weak = lib_weak.clone();
+    let preview_core = core.clone();
     let mut lib_focused = false;
+    let mut preview_active = false;
     timer.start(
         TimerMode::Repeated,
         Duration::from_millis(100),
@@ -115,9 +119,33 @@ fn run() -> anyhow::Result<()> {
                     ui::focus_library(&w);
                     lib_focused = true;
                 }
+                // Live preview only runs while the window is actually on screen
+                // (visible, not minimized, not cloaked, not covered). Hidden or
+                // minimized: the engine gets no preview work and the UI timer is
+                // stopped, so idle cost stays at zero.
+                let on_screen = ui::on_screen(&w);
+                if on_screen != preview_active {
+                    preview_active = on_screen;
+                    let _ = timer_core.engine.tx.send(EngineCommand::SetPreview(on_screen));
+                    if on_screen {
+                        let pw = preview_weak.clone();
+                        let pc = preview_core.clone();
+                        preview_timer.start(
+                            TimerMode::Repeated,
+                            Duration::from_millis(33),
+                            move || {
+                                if let Some(w) = pw.upgrade() {
+                                    ui::refresh_preview(&w, &pc);
+                                }
+                            },
+                        );
+                    } else {
+                        preview_timer.stop();
+                    }
+                }
                 // Hidden library: nothing to refresh; skip the settings clone, row
                 // diffing and RAM query while the window is not on screen.
-                if w.window().is_visible() {
+                if on_screen {
                     ui::refresh_library(&w, &timer_core);
                 }
             }
