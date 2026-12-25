@@ -1,0 +1,250 @@
+// Reusable glass controls for the library window.
+import { Theme } from "theme.slint";
+
+export component GlassPane inherits Rectangle {
+    border-radius: 24px;
+    background: Theme.pane;
+    border-width: 1px;
+    border-color: Theme.stroke;
+}
+
+export component GlassRow inherits Rectangle {
+    height: 44px;
+    border-radius: 12px;
+    background: #FFFFFF08;
+    border-width: 1px;
+    border-color: #FFFFFF12;
+}
+
+export component Toggle inherits Rectangle {
+    in-out property <bool> checked: false;
+    callback toggled(bool);
+    width: 34px;
+    height: 19px;
+    border-radius: 9.5px;
+    background: root.checked ? #D6E4F8E0 : #FFFFFF1F;
+    animate background { duration: 200ms; easing: ease-out; }
+
+    Rectangle {
+        x: root.checked ? parent.width - self.width - 3px : 3px;
+        y: 3px;
+        width: 13px;
+        height: 13px;
+        border-radius: 6.5px;
+        background: root.checked ? #0A1322 : #C8D4E6;
+        animate x { duration: 200ms; easing: ease-out; }
+    }
+
+    TouchArea {
+        clicked => { root.toggled(!root.checked); }
+    }
+}
+
+export component Segmented inherits Rectangle {
+    in-out property <[string]> options: [];
+    in-out property <int> current: 0;
+    callback chosen(int);
+    height: 30px;
+    border-radius: 999px;
+    background: #FFFFFF0A;
+    border-width: 1px;
+    border-color: #FFFFFF14;
+
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 2px;
+        for opt[idx] in root.options : Rectangle {
+            border-radius: 999px;
+            background: root.current == idx ? #DCE7F524 : transparent;
+            horizontal-stretch: 1.0;
+            Text {
+                text: opt;
+                color: root.current == idx ? Theme.ink : Theme.ink-dim;
+                font-size: 11px;
+                font-weight: 500;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            TouchArea {
+                clicked => { root.chosen(idx); }
+            }
+        }
+    }
+}
+
+export component ChoiceTile inherits Rectangle {
+    in-out property <bool> active: false;
+    in-out property <string> title: "";
+    in-out property <string> subtitle: "";
+    callback clicked;
+    height: 74px;
+    border-radius: 12px;
+    background: root.active ? #DCE8F81C : #FFFFFF08;
+    border-width: 1px;
+    border-color: root.active ? #E8F1FC61 : #FFFFFF13;
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 4px;
+        alignment: start;
+        Text {
+            text: root.title;
+            color: Theme.ink;
+            font-size: 12px;
+            font-weight: 500;
+        }
+        Text {
+            text: root.subtitle;
+            color: Theme.ink-dim;
+            font-size: 10.5px;
+        }
+    }
+    TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+export component PillButton inherits Rectangle {
+    in-out property <string> text: "";
+    callback clicked;
+    height: 28px;
+    min-width: 64px;
+    border-radius: 999px;
+    background: #FFFFFF0D;
+    border-width: 1px;
+    border-color: #FFFFFF17;
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        alignment: center;
+        Text {
+            text: root.text;
+            color: Theme.ink;
+            font-size: 11px;
+            font-weight: 500;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+export component CardLabel inherits Text {
+    color: Theme.ink-dim;
+    font-size: 11px;
+    font-weight: 500;
+}
+
+export component TabButton inherits Rectangle {
+    in-out property <string> label: "";
+    in-out property <bool> active: false;
+    in-out property <bool> dot-on: false;
+    in-out property <bool> has-dot: false;
+    callback clicked;
+    height: 34px;
+    width: 84px;
+    border-radius: 999px;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 5px;
+        alignment: center;
+        Text {
+            text: root.label;
+            color: root.active ? Theme.ink : Theme.ink-dim;
+            font-size: 11.5px;
+            font-weight: root.active ? 600 : 400;
+            vertical-alignment: center;
+        }
+        if root.has-dot : Rectangle {
+            width: 4px;
+            height: 4px;
+            border-radius: 2px;
+            background: root.dot-on ? #DCE7F5D9 : #DCE7F530;
+        }
+    }
+    TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+export component SliderRow inherits Rectangle {
+    in-out property <string> label: "";
+    in-out property <string> value-text: "";
+    in property <float> value: 0;
+    in property <float> minimum: 0;
+    in property <float> maximum: 100;
+    in property <float> step: 1;
+    callback changed(float);
+    height: 30px;
+    background: transparent;
+
+    function value-at(mx: length) -> float {
+        return clamp(
+            round(
+                (root.minimum
+                    + clamp((mx - 6.5px) / max(1px, track.width - 13px), 0.0, 1.0)
+                        * (root.maximum - root.minimum))
+                    / root.step
+            ) * root.step,
+            root.minimum,
+            root.maximum
+        );
+    }
+
+    HorizontalLayout {
+        spacing: 12px;
+        alignment: center;
+        Text {
+            text: root.label;
+            color: Theme.ink;
+            font-size: 12px;
+            width: 110px;
+            vertical-alignment: center;
+        }
+        track := TouchArea {
+            height: 20px;
+            horizontal-stretch: 1.0;
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                    root.changed(root.value-at(self.mouse-x));
+                }
+            }
+            moved => {
+                if (self.pressed) {
+                    root.changed(root.value-at(self.mouse-x));
+                }
+            }
+            Rectangle {
+                x: 0;
+                y: (parent.height - self.height) / 2;
+                width: parent.width;
+                height: 3px;
+                border-radius: 1.5px;
+                background: #FFFFFF24;
+            }
+            Rectangle {
+                x: clamp((root.value - root.minimum) / max(0.0001, root.maximum - root.minimum), 0.0, 1.0) * (parent.width - 13px);
+                y: (parent.height - 13px) / 2;
+                width: 13px;
+                height: 13px;
+                border-radius: 6.5px;
+                background: #F1F5FA;
+            }
+        }
+        Text {
+            text: root.value-text;
+            color: Theme.ink-dim;
+            font-family: Theme.font-mono;
+            font-size: 10.5px;
+            width: 56px;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+}

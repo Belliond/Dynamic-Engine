@@ -1,4 +1,17 @@
-import { CheckBox, ScrollView, Slider } from "std-widgets.slint";
+// Dynamic Engine — floating glass library window (native Slint, software renderer).
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import {
+    CardLabel,
+    ChoiceTile,
+    GlassPane,
+    GlassRow,
+    PillButton,
+    Segmented,
+    SliderRow,
+    TabButton,
+    Toggle,
+} from "components.slint";
 import { ClockView } from "clock.slint";
 
 export struct WallpaperRow {
@@ -7,61 +20,65 @@ export struct WallpaperRow {
     active: bool,
 }
 
-component PillButton inherits Rectangle {
-    in property <string> label;
-    in property <bool> accent: false;
-    in property <bool> danger: false;
-    in property <bool> enabled: true;
-    callback clicked();
-
-    height: 34px;
-    min-width: 72px;
-    border-radius: 8px;
-    background: !root.enabled ? #1a1d24
-        : root.accent ? (ta.pressed ? #1d4ed8 : ta.has-hover ? #3b82f6 : #2563eb)
-        : root.danger ? (ta.pressed ? #7f1d1d : ta.has-hover ? #3b1a1a : #2a1717)
-        : (ta.pressed ? #262b36 : ta.has-hover ? #2b313d : #1c2029);
-    border-width: 1px;
-    border-color: root.accent ? #3b82f6 : root.danger ? #7f1d1d : #2e3441;
-    opacity: root.enabled ? 1.0 : 0.45;
-
-    Text {
-        text: root.label;
-        color: root.danger ? #fca5a5 : white;
-        font-size: 13px;
-        font-weight: 600;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-
-    ta := TouchArea {
-        enabled: root.enabled;
-        clicked => { root.clicked(); }
-    }
+// Small horizontal tab item for the navbar pill track.
+component NavTab inherits TabButton {
+    width: 82px;
 }
 
 export component LibraryWindow inherits Window {
     title: "Dynamic Engine";
-    width: 880px;
-    height: 800px;
-    background: #0f1115;
-    default-font-family: "Segoe UI";
-    default-font-size: 14px;
+    no-frame: true;
+    width: 1180px;
+    height: 860px;
+    background: #050911;
+    default-font-family: Theme.font-ui;
+    default-font-size: 13px;
+    icon: @image-url("../assets/logo.png");
 
+    // ---- Settings snapshot (pushed by src/ui.rs) ----
     in-out property <[WallpaperRow]> rows;
     in-out property <string> active-name: "None";
     in-out property <string> status: "No wallpaper selected";
     in-out property <bool> status-error: false;
-    in-out property <string> ram-text: "0 MB";
     in-out property <int> fit-index: 0;
-    in-out property <[string]> fit-labels: ["Fill", "Fit", "Stretch", "Center"];
     in-out property <bool> paused: false;
-    in-out property <bool> island-enabled: true;
     in-out property <bool> autostart: false;
+    in-out property <bool> pause-on-fullscreen: true;
+
+    in-out property <bool> module-wallpaper: true;
+    in-out property <bool> module-taskbar: true;
+    in-out property <bool> module-widgets: true;
+    in-out property <bool> island-enabled: true;
+
+    in-out property <int> scene-index: 0;
+    in-out property <float> scene-speed: 1.0;
+    in-out property <int> scene-blur: 0;
+    in-out property <int> frame-limit: 60;
+
+    in-out property <int> taskbar-mode: 1;
+    in-out property <int> taskbar-opacity: 10;
+    in-out property <int> taskbar-tint-index: 0;
+    in-out property <bool> taskbar-floating: false;
+    in-out property <bool> taskbar-border: false;
+
+    in-out property <int> island-mode: 0;
+    in-out property <int> island-align: 1;
+    in-out property <int> island-offset: 12;
+
+    in-out property <bool> widget-clock: false;
+    in-out property <bool> widget-telemetry: false;
+    in-out property <bool> widget-weather: false;
+    in-out property <bool> widget-visualizer: false;
+    in-out property <int> widget-opacity: 100;
+
+    in-out property <int> profile-index: 0;
+
     in-out property <bool> clock-enabled: true;
+    in-out property <bool> clock-24h: true;
+    in-out property <int> clock-dateformat-index: 0;
+    in-out property <float> clock-scale: 100;
     in-out property <float> clock-x: 0;
     in-out property <float> clock-y: 0;
-    in-out property <float> clock-scale: 100;
     in-out property <float> work-width: 1920;
     in-out property <float> work-height: 1080;
     in-out property <float> dpi-scale: 1.0;
@@ -69,12 +86,55 @@ export component LibraryWindow inherits Window {
     in-out property <string> clock-date: "24 DEC 2026";
     in-out property <string> clock-time: "- 20:55 -";
     in-out property <string> clock-day-font: "Quicksand";
-    in-out property <bool> clock-24h: true;
-    in-out property <int> clock-dateformat-index: 0;
-    in-out property <[string]> clock-dateformat-labels: ["01 SEP 2026", "27 JANUARY 2025", "27 JANUARY, 2025", "27 JANUARY, 2025."];
 
-    // Preview mapping: physical work-area pixels -> pixels of the 320x180 preview box.
-    property <float> preview-fit: min(320 / root.work-width, 180 / root.work-height);
+    // ---- Live telemetry / preview values ----
+    in-out property <string> navbar-ram: "— MB";
+    in-out property <string> navbar-cpu: "—%";
+    in-out property <string> navbar-gpu: "—";
+    in-out property <string> mem-card: "— MB";
+    in-out property <string> cpu-card: "—%";
+    in-out property <string> perf-text: "";
+    in-out property <bool> perf-visible: false;
+    in-out property <string> perf-fps: "—";
+    in-out property <string> perf-ms: "—";
+    in-out property <string> perf-gpu: "—";
+    in-out property <string> perf-cpu: "—";
+    in-out property <string> perf-gpu-temp: "";
+
+    in-out property <string> widget-clock-line1: "20:55";
+    in-out property <string> widget-clock-line2: "Thursday, 24 Dec 2026";
+    in-out property <string> widget-cpu: "—";
+    in-out property <string> widget-ram: "— MB";
+    in-out property <string> widget-temp: "—";
+    in-out property <string> widget-weather-line: "Weather";
+    in-out property <[float]> widget-bars: [0.0, 0.0, 0.0, 0.0, 0.0];
+
+    in-out property <string> island-timer: "25:00";
+    in-out property <string> notice-title: "Dynamic Engine";
+    in-out property <string> notice-detail: "Ready";
+
+    in-out property <string> toast-text: "";
+
+    // Chart
+    in-out property <string> ram-line: "";
+    in-out property <string> ram-fill: "";
+    in-out property <string> cpu-dash: "";
+    in-out property <float> chart-w: 600;
+    in-out property <float> chart-h: 150;
+    in-out property <[float]> ram-tick-y: [];
+    in-out property <[string]> ram-tick-text: [];
+    in-out property <[float]> cpu-tick-y: [];
+    in-out property <[string]> cpu-tick-text: [];
+
+    // My Desktop still image (loaded by Rust only when active path changes).
+    in-out property <image> still-image;
+    in-out property <bool> still-image-ready: false;
+
+    // ---- UI-only state ----
+    in-out property <int> tab: 0;
+
+    // Desktop clock mini preview mapping (physical work-area pixels -> 320x180 box).
+    property <float> preview-fit: min(320 / max(1, root.work-width), 180 / max(1, root.work-height));
     property <length> preview-w: 1px * (root.work-width * root.preview-fit);
     property <length> preview-h: 1px * (root.work-height * root.preview-fit);
     property <float> preview-clock-scale: (root.clock-scale / 100) * root.dpi-scale * root.preview-fit;
@@ -85,265 +145,1593 @@ export component LibraryWindow inherits Window {
     property <float> drag-start-x: 0;
     property <float> drag-start-y: 0;
 
+    // ---- Derived labels ----
+    property <[string]> tab-labels: ["Overview", "Wallpaper", "Taskbar", "Island", "Widgets", "System"];
+    property <[string]> scene-names: ["My Desktop", "Mist Navy", "Gridline", "Tide", "Drift"];
+    property <[string]> scene-subs: ["Snapshot", "Fluid", "Minimal", "Waves", "Particles"];
+    property <[string]> fit-labels: ["Fill", "Fit", "Stretch", "Center"];
+    property <[string]> profile-labels: ["Work", "Gaming", "Minimal"];
+    property <[string]> taskbar-mode-labels: ["Clear", "Blur", "Acrylic", "Opaque"];
+    property <[string]> island-mode-labels: ["Idle", "Timer", "Notice"];
+    property <[string]> island-mode-subs: ["Minimal pill", "Focus session", "Build alert"];
+    property <[string]> align-labels: ["Left", "Center", "Right"];
+    property <[string]> clock-dateformat-labels: ["01 SEP 2026", "27 JANUARY 2025", "27 JANUARY, 2025", "27 JANUARY, 2025."];
+    property <[color]> tint-colors: [#060B15, #0D182E, #14223A, #181E2A, #D2E1F5];
+
+    property <string> scene-name: root.scene-names[clamp(root.scene-index, 0, 4)];
+    property <string> taskbar-mode-name: root.taskbar-mode-labels[clamp(root.taskbar-mode - 1, 0, 3)];
+    property <string> profile-name: root.profile-labels[clamp(root.profile-index, 0, 2)];
+    property <string> island-mode-name: root.island-mode-labels[clamp(root.island-mode, 0, 2)];
+    property <string> speed-text: root.scene-speed.to-fixed(1) + "x";
+    property <string> blur-text: root.scene-blur + " px";
+    property <string> opacity-text: root.taskbar-opacity + "%";
+    property <string> offset-text: root.island-offset + " px";
+    property <string> widget-opacity-text: root.widget-opacity + "%";
+    property <string> clock-scale-text: root.clock-scale.to-fixed(0) + "%";
+
+    property <string> ov-wallpaper-desc: root.module-wallpaper ? "\{root.scene-name} · \{root.frame-limit} fps" : "Off";
+    property <string> ov-taskbar-desc: root.module-taskbar ? "\{root.taskbar-mode-name} · \{root.taskbar-opacity}%" : "Off";
+    property <string> ov-island-desc: root.island-enabled ? root.island-mode-name : "Off";
+    property <string> ov-widgets-desc: !root.module-widgets ? "Off"
+        : (root.widget-clock || root.widget-telemetry || root.widget-weather || root.widget-visualizer)
+            ? (root.widget-count-text + " active")
+            : (root.scene-index == 0 ? "Glass Perf Pill" : "None");
+    property <string> widget-count-text: root.widget-count + " active";
+    property <int> widget-count: (root.widget-clock ? 1 : 0) + (root.widget-telemetry ? 1 : 0) + (root.widget-weather ? 1 : 0) + (root.widget-visualizer ? 1 : 0);
+
+    // Stage taskbar strip geometry and colors.
+    property <bool> tb-strip-hidden: root.scene-index == 0 && root.module-taskbar && root.taskbar-mode == 1 && !root.taskbar-floating;
+    property <float> tb-alpha: !root.module-taskbar ? 0.92
+        : root.taskbar-mode == 1 ? min(root.taskbar-opacity, 15) / 100.0
+        : root.taskbar-mode == 4 ? 0.94
+        : root.taskbar-opacity / 100.0;
+    property <color> tb-tint: root.tint-colors[clamp(root.taskbar-tint-index, 0, 4)];
+    property <brush> tb-fill: root.tb-tint.with-alpha(root.tb-alpha);
+    property <bool> tb-glass-overlay: root.module-taskbar && (root.taskbar-mode == 2 || root.taskbar-mode == 3);
+
+    // Island pill geometry.
+    property <length> island-w: root.island-mode == 0 ? 112px : (root.island-mode == 1 ? 168px : 264px);
+    property <length> island-x: root.island-align == 0 ? 12px
+        : root.island-align == 2 ? stage.width - root.island-w - 12px
+        : (stage.width - root.island-w) / 2;
+
+    // Perf pill visibility: widgets module on, or a live My Desktop.
+    property <bool> perf-shown: root.module-widgets || root.scene-index == 0;
+
     callback add-clicked();
     callback select(string);
     callback remove(string);
     callback fit-changed(int);
-    callback pause-toggled(bool);
+    callback scene-chosen(int);
+    callback speed-changed(float);
+    callback blur-changed(float);
+    callback frame-chosen(int);
+    callback module-wallpaper-toggled(bool);
+    callback module-taskbar-toggled(bool);
+    callback module-widgets-toggled(bool);
     callback island-toggled(bool);
-    callback autostart-toggled(bool);
+    callback taskbar-mode-chosen(int);
+    callback taskbar-opacity-changed(float);
+    callback taskbar-tint-chosen(int);
+    callback taskbar-floating-toggled(bool);
+    callback taskbar-border-toggled(bool);
+    callback island-mode-chosen(int);
+    callback island-align-chosen(int);
+    callback island-offset-changed(float);
+    callback island-cycle-clicked();
+    callback widget-clock-toggled(bool);
+    callback widget-telemetry-toggled(bool);
+    callback widget-weather-toggled(bool);
+    callback widget-visualizer-toggled(bool);
+    callback widget-opacity-changed(float);
+    callback profile-chosen(int);
+    callback cycle-profile-clicked();
+    callback engine-master-clicked();
+    callback reset-clicked();
     callback clock-toggled(bool);
     callback clock-moved(float, float);
     callback clock-scale-changed(float);
     callback clock-24h-toggled(bool);
     callback clock-dateformat-changed(int);
+    callback autostart-toggled(bool);
+    callback pause-on-fullscreen-toggled(bool);
+    callback jump-tab(int);
+    callback minimize-clicked();
+    callback close-clicked();
+
+    // ---- Ambient background ----
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: @linear-gradient(180deg, #060B156B 0%, #050911AD 100%);
+    }
+    Rectangle {
+        width: parent.width;
+        height: 340px;
+        background: @linear-gradient(180deg, #A0BEE60F 0%, #A0BEE600 100%);
+    }
 
     VerticalLayout {
-        padding: 26px;
-        spacing: 16px;
+        padding: 16px;
+        spacing: 14px;
 
-        // Title row
-        HorizontalLayout {
-            spacing: 12px;
-            VerticalLayout {
-                spacing: 2px;
-                horizontal-stretch: 1.0;
-                Text { text: "Dynamic Engine"; color: #f9fafb; font-size: 26px; font-weight: 700; }
-                Text { text: "Low-RAM live wallpapers behind your desktop icons"; color: #8b93a1; font-size: 13px; }
-            }
-            VerticalLayout {
-                alignment: center;
-                PillButton { label: "+  Add wallpaper"; accent: true; width: 156px; clicked => { root.add-clicked(); } }
-            }
-        }
-
-        // Status card
+        // ---- Floating glass navbar ----
         Rectangle {
-            height: 66px;
-            border-radius: 12px;
-            background: #161a21;
+            height: 52px;
+            border-radius: 999px;
+            background: #0B12208F;
             border-width: 1px;
-            border-color: #232936;
+            border-color: #FFFFFF1C;
+            clip: true;
+
+            WindowMoveArea { enabled: true; }
+
             HorizontalLayout {
-                padding-left: 18px;
-                padding-right: 18px;
+                padding-left: 14px;
+                padding-right: 10px;
                 spacing: 12px;
+                alignment: center;
+
+                // Brand
+                HorizontalLayout {
+                    spacing: 9px;
+                    alignment: center;
+                    Image {
+                        width: 28px;
+                        height: 28px;
+                        source: @image-url("../assets/logo.png");
+                        image-fit: contain;
+                    }
+                    Text {
+                        text: "Dynamic Engine";
+                        color: #F2F6FC;
+                        font-size: 13px;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "1.4";
+                        color: #F2F6FC59;
+                        font-family: Theme.font-mono;
+                        font-size: 10px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // Pill track with six tabs + sliding indicator
                 Rectangle {
-                    width: 10px;
-                    height: 10px;
-                    border-radius: 5px;
-                    background: root.status-error ? #ef4444 : (root.paused ? #f59e0b : #22c55e);
-                }
-                VerticalLayout {
-                    alignment: center;
-                    spacing: 2px;
+                    height: 40px;
+                    border-radius: 999px;
+                    background: #FFFFFF0A;
+                    border-width: 1px;
+                    border-color: #FFFFFF14;
                     horizontal-stretch: 1.0;
-                    Text { text: root.status; color: #e5e7eb; font-size: 14px; font-weight: 600; overflow: elide; }
-                    Text { text: "Active: \{root.active-name}"; color: #8b93a1; font-size: 12px; overflow: elide; }
+                    clip: true;
+
+                    Rectangle {
+                        x: (parent.width - 492px) / 2 + root.tab * 82px;
+                        y: 3px;
+                        width: 82px;
+                        height: 34px;
+                        border-radius: 999px;
+                        background: #DCE7F51F;
+                        border-width: 1px;
+                        border-color: #DCE7F52E;
+                        animate x { duration: 340ms; easing: ease-out; }
+                    }
+
+                    HorizontalLayout {
+                        padding: 3px;
+                        spacing: 0px;
+                        alignment: center;
+                        for label[i] in root.tab-labels : NavTab {
+                            label: label;
+                            active: root.tab == i;
+                            has-dot: i >= 1 && i <= 4;
+                            dot-on: (i == 1 && root.module-wallpaper)
+                                || (i == 2 && root.module-taskbar)
+                                || (i == 3 && root.island-enabled)
+                                || (i == 4 && root.module-widgets);
+                            clicked => { root.tab = i; }
+                        }
+                    }
                 }
-                VerticalLayout {
-                    alignment: center;
-                    Text { text: root.ram-text; color: #cbd5e1; font-size: 13px; font-weight: 600; horizontal-alignment: right; }
-                    Text { text: "process RAM"; color: #6b7280; font-size: 11px; horizontal-alignment: right; }
+
+                // Telemetry pill
+                Rectangle {
+                    height: 28px;
+                    border-radius: 999px;
+                    background: #FFFFFF08;
+                    border-width: 1px;
+                    border-color: #FFFFFF10;
+                    visible: root.width >= 1000px;
+                    HorizontalLayout {
+                        padding-left: 11px;
+                        padding-right: 11px;
+                        alignment: center;
+                        Text {
+                            text: "\{root.navbar-ram} · \{root.navbar-cpu} · gpu \{root.navbar-gpu}";
+                            color: #F2F6FC8C;
+                            font-family: Theme.font-mono;
+                            font-size: 10.5px;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                // Profile cycle button
+                PillButton {
+                    text: root.profile-name;
+                    width: 76px;
+                    clicked => { root.cycle-profile-clicked(); }
+                }
+
+                // Engine master button
+                Rectangle {
+                    height: 28px;
+                    border-radius: 999px;
+                    background: #FFFFFF08;
+                    border-width: 1px;
+                    border-color: #FFFFFF10;
+                    HorizontalLayout {
+                        padding-left: 11px;
+                        padding-right: 12px;
+                        spacing: 6px;
+                        alignment: center;
+                        Rectangle {
+                            width: 6px;
+                            height: 6px;
+                            border-radius: 3px;
+                            background: root.paused ? #FFFFFF4D : #DCE7F5;
+                        }
+                        Text {
+                            text: root.paused ? "Paused" : "Live";
+                            color: #F2F6FCE6;
+                            font-size: 11px;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                        }
+                    }
+                    TouchArea { clicked => { root.engine-master-clicked(); } }
+                }
+
+                // Window controls
+                Rectangle {
+                    width: 26px;
+                    height: 26px;
+                    border-radius: 13px;
+                    background: ctl-min.has-hover ? #FFFFFF14 : transparent;
+                    Text {
+                        text: "–";
+                        color: #F2F6FCB3;
+                        font-size: 14px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    ctl-min := TouchArea { clicked => { root.minimize-clicked(); } }
+                }
+                Rectangle {
+                    width: 26px;
+                    height: 26px;
+                    border-radius: 13px;
+                    background: ctl-close.has-hover ? #F8717133 : transparent;
+                    Text {
+                        text: "×";
+                        color: #F2F6FCB3;
+                        font-size: 15px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    ctl-close := TouchArea { clicked => { root.close-clicked(); } }
                 }
             }
         }
 
-        // Wallpaper library
-        VerticalLayout {
+        // ---- Workspace ----
+        GlassPane {
             vertical-stretch: 1.0;
-            spacing: 8px;
-            Text { text: "Library"; color: #cbd5e1; font-size: 14px; font-weight: 600; }
-            Rectangle {
-                vertical-stretch: 1.0;
-                border-radius: 12px;
-                background: #12151b;
-                border-width: 1px;
-                border-color: #202634;
-                clip: true;
 
-                if root.rows.length == 0 : VerticalLayout {
-                    alignment: center;
-                    spacing: 6px;
-                    Text { text: "No wallpapers yet"; color: #9ca3af; font-size: 15px; font-weight: 600; horizontal-alignment: center; }
-                    Text { text: "Add an MP4, GIF or image and it will play behind your desktop icons."; color: #6b7280; font-size: 12px; horizontal-alignment: center; }
-                }
+            ScrollView {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: parent.height - 2px;
+                vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                mouse-drag-pan-enabled: false;
 
-                if root.rows.length > 0 : ScrollView {
-                    VerticalLayout {
-                        padding: 8px;
-                        spacing: 6px;
-                        for row in root.rows : Rectangle {
-                            height: 54px;
-                            border-radius: 9px;
-                            background: row.active ? #172033 : #171b23;
-                            border-width: 1px;
-                            border-color: row.active ? #2f4a7a : transparent;
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 16px;
+
+                    // Preview bar
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: center;
+                        Text {
+                            text: "Desktop Preview";
+                            color: Theme.ink;
+                            font-size: 13px;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: root.profile-name;
+                            color: #F2F6FC66;
+                            font-family: Theme.font-mono;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                        Rectangle { horizontal-stretch: 1.0; }
+                        Segmented {
+                            width: 220px;
+                            options: root.profile-labels;
+                            current: root.profile-index;
+                            chosen(i) => { root.profile-chosen(i); }
+                        }
+                        PillButton {
+                            text: "Cycle Island";
+                            width: 106px;
+                            clicked => { root.island-cycle-clicked(); }
+                        }
+                        PillButton {
+                            text: "Reset";
+                            width: 68px;
+                            clicked => { root.reset-clicked(); }
+                        }
+                    }
+
+                    // 16:9 stage
+                    Rectangle {
+                        height: min(540px, max(320px, (root.width - 84px) * 9 / 16));
+                        border-radius: 16px;
+                        border-width: 1px;
+                        border-color: #FFFFFF1A;
+                        background: #050911;
+                        clip: true;
+                        stage := Rectangle {
+                            x: 0;
+                            y: 0;
+                            width: parent.width;
+                            height: parent.height;
+
+                            // Scene art (static procedural renders, no timers).
+                            if root.scene-index == 0 : Rectangle {
+                                width: parent.width;
+                                height: parent.height;
+                                background: #060B15;
+                                if root.still-image-ready : Image {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    source: root.still-image;
+                                    image-fit: cover;
+                                }
+                                if !root.still-image-ready : VerticalLayout {
+                                    alignment: center;
+                                    spacing: 6px;
+                                    Text {
+                                        text: root.active-name;
+                                        color: #F2F6FCE6;
+                                        font-size: 16px;
+                                        font-weight: 500;
+                                        horizontal-alignment: center;
+                                    }
+                                    Text {
+                                        text: "My Desktop · live wallpaper";
+                                        color: #F2F6FC73;
+                                        font-size: 11px;
+                                        horizontal-alignment: center;
+                                    }
+                                }
+                            }
+                            if root.scene-index == 1 : Rectangle {
+                                width: parent.width;
+                                height: parent.height;
+                                background: @linear-gradient(160deg, #040812 0%, #09162B 55%, #050B16 100%);
+                                Rectangle {
+                                    x: parent.width * 0.62;
+                                    y: -parent.height * 0.35;
+                                    width: parent.width * 0.7;
+                                    height: parent.width * 0.7;
+                                    border-radius: parent.width * 0.35;
+                                    background: #7FB0FF1C;
+                                }
+                                Rectangle {
+                                    x: -parent.width * 0.18;
+                                    y: parent.height * 0.45;
+                                    width: parent.width * 0.55;
+                                    height: parent.width * 0.55;
+                                    border-radius: parent.width * 0.275;
+                                    background: #9B8CFF17;
+                                }
+                            }
+                            if root.scene-index == 2 : Rectangle {
+                                width: parent.width;
+                                height: parent.height;
+                                background: #050A14;
+                                for i in 32 : Rectangle {
+                                    x: i * 30px;
+                                    y: 0;
+                                    width: 1px;
+                                    height: parent.height;
+                                    background: #FFFFFF0A;
+                                }
+                                for i in 18 : Rectangle {
+                                    x: 0;
+                                    y: i * 30px;
+                                    width: parent.width;
+                                    height: 1px;
+                                    background: #FFFFFF0A;
+                                }
+                            }
+                            if root.scene-index == 3 : Rectangle {
+                                width: parent.width;
+                                height: parent.height;
+                                background: @linear-gradient(180deg, #040811 0%, #0C1B33 100%);
+                                Rectangle {
+                                    x: 0;
+                                    y: parent.height * 0.55;
+                                    width: parent.width;
+                                    height: parent.height * 0.45;
+                                    background: #4C7FC41F;
+                                    border-radius: parent.width;
+                                }
+                                Rectangle {
+                                    x: 0;
+                                    y: parent.height * 0.72;
+                                    width: parent.width;
+                                    height: parent.height * 0.28;
+                                    background: #6FA8E82B;
+                                    border-radius: parent.width;
+                                }
+                                Rectangle {
+                                    x: 0;
+                                    y: parent.height * 0.86;
+                                    width: parent.width;
+                                    height: parent.height * 0.14;
+                                    background: #A7CFF53D;
+                                    border-radius: parent.width;
+                                }
+                            }
+                            if root.scene-index == 4 : Rectangle {
+                                width: parent.width;
+                                height: parent.height;
+                                background: @linear-gradient(170deg, #04070F 0%, #091426 100%);
+                                for i in 24 : Rectangle {
+                                    x: Math.mod(i * 137, 97) / 97 * parent.width;
+                                    y: Math.mod(i * 71, 53) / 53 * parent.height;
+                                    width: 2px;
+                                    height: 2px;
+                                    border-radius: 1px;
+                                    background: #FFFFFF73;
+                                }
+                            }
+
+                            // Taskbar strip
+                            if !root.tb-strip-hidden : Rectangle {
+                                x: root.taskbar-floating ? 12px : 0px;
+                                y: root.taskbar-floating ? parent.height - 50px : parent.height - 44px;
+                                width: root.taskbar-floating ? min(parent.width - 24px, 384px) : parent.width;
+                                height: root.taskbar-floating ? 40px : 44px;
+                                border-radius: root.taskbar-floating ? 16px : 0px;
+                                background: root.tb-fill;
+                                border-width: 1px;
+                                border-color: root.taskbar-border
+                                    ? (root.taskbar-floating ? #FFFFFF29 : #FFFFFF24)
+                                    : transparent;
+
+                                if root.tb-glass-overlay : Rectangle {
+                                    x: 0;
+                                    y: 0;
+                                    width: parent.width;
+                                    height: parent.height;
+                                    border-radius: parent.border-radius;
+                                    background: root.taskbar-mode == 3 ? #FFFFFF14 : #FFFFFF0A;
+                                }
+
+                                // Centered app squares.
+                                HorizontalLayout {
+                                    x: (parent.width - 140px) / 2;
+                                    y: 0;
+                                    width: 140px;
+                                    height: parent.height;
+                                    alignment: center;
+                                    spacing: 8px;
+                                    for i in 5 : Rectangle {
+                                        width: 24px;
+                                        height: 24px;
+                                        border-radius: 6px;
+                                        background: #FFFFFF1F;
+                                    }
+                                }
+                                // Clock right.
+                                VerticalLayout {
+                                    x: parent.width - 84px;
+                                    y: 0;
+                                    width: 74px;
+                                    height: parent.height;
+                                    alignment: center;
+                                    spacing: 0px;
+                                    Text {
+                                        text: root.widget-clock-line1;
+                                        color: #F2F6FCE6;
+                                        font-family: Theme.font-mono;
+                                        font-size: 9.5px;
+                                        horizontal-alignment: right;
+                                    }
+                                    Text {
+                                        text: root.clock-date;
+                                        color: #F2F6FC80;
+                                        font-family: Theme.font-mono;
+                                        font-size: 9.5px;
+                                        horizontal-alignment: right;
+                                    }
+                                }
+                                // Weather left when ready.
+                                if root.widget-temp != "—" : Text {
+                                    x: 12px;
+                                    y: 0;
+                                    height: parent.height;
+                                    text: root.widget-temp;
+                                    color: #F2F6FCCC;
+                                    font-family: Theme.font-mono;
+                                    font-size: 9.5px;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            // Island pill
+                            if root.island-enabled : Rectangle {
+                                x: root.island-x;
+                                y: root.island-offset * 1px;
+                                width: root.island-w;
+                                height: 40px;
+                                border-radius: 20px;
+                                background: #060B15C7;
+                                border-width: 1px;
+                                border-color: #FFFFFF24;
+
+                                if root.island-mode == 0 : HorizontalLayout {
+                                    alignment: center;
+                                    spacing: 6px;
+                                    Rectangle { width: 6px; height: 6px; border-radius: 3px; background: #FFFFFFBF; }
+                                    Text {
+                                        text: "idle";
+                                        color: #FFFFFFBF;
+                                        font-family: Theme.font-mono;
+                                        font-size: 10.5px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                if root.island-mode == 1 : HorizontalLayout {
+                                    alignment: center;
+                                    spacing: 8px;
+                                    Rectangle { width: 6px; height: 6px; border-radius: 3px; background: #FFFFFFCC; }
+                                    Text {
+                                        text: "Focus";
+                                        color: #FFFFFF99;
+                                        font-size: 10.5px;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: root.island-timer;
+                                        color: #FFFFFFF2;
+                                        font-family: Theme.font-mono;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                if root.island-mode == 2 : VerticalLayout {
+                                    x: 12px;
+                                    width: parent.width - 24px;
+                                    alignment: center;
+                                    spacing: 1px;
+                                    Text {
+                                        text: root.notice-title;
+                                        color: #FFFFFFF2;
+                                        font-family: Theme.font-mono;
+                                        font-size: 10.5px;
+                                        horizontal-alignment: left;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: root.notice-detail;
+                                        color: #FFFFFF80;
+                                        font-size: 9px;
+                                        horizontal-alignment: left;
+                                        overflow: elide;
+                                    }
+                                }
+                                TouchArea { clicked => { root.island-cycle-clicked(); } }
+                            }
+
+                            // Perf pill (top-right)
+                            if root.perf-shown && root.perf-text != "" : Rectangle {
+                                x: parent.width - self.width - 12px;
+                                y: 12px;
+                                width: 252px;
+                                height: 26px;
+                                border-radius: 13px;
+                                background: #060B15C7;
+                                border-width: 1px;
+                                border-color: #FFFFFF1F;
+                                Text {
+                                    text: root.perf-text;
+                                    color: #F2F6FCC4;
+                                    font-family: Theme.font-mono;
+                                    font-size: 9.5px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+
+                            // Widgets layer (static preview)
+                            if root.module-widgets : Rectangle {
+                                width: parent.width;
+                                height: parent.height;
+                                opacity: root.widget-opacity / 100.0;
+
+                                if root.widget-clock : Rectangle {
+                                    x: 20px;
+                                    y: 20px;
+                                    width: 200px;
+                                    height: 72px;
+                                    border-radius: 12px;
+                                    background: #060B156B;
+                                    border-width: 1px;
+                                    border-color: #FFFFFF1A;
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 2px;
+                                        alignment: center;
+                                        Text {
+                                            text: root.widget-clock-line1;
+                                            color: #FFFFFFF2;
+                                            font-size: 28px;
+                                            font-weight: 300;
+                                        }
+                                        Text {
+                                            text: root.widget-clock-line2;
+                                            color: #FFFFFF8C;
+                                            font-size: 10.5px;
+                                        }
+                                    }
+                                }
+                                if root.widget-telemetry : Rectangle {
+                                    x: parent.width - self.width - 20px;
+                                    y: 20px;
+                                    width: 140px;
+                                    height: 72px;
+                                    border-radius: 12px;
+                                    background: #060B156B;
+                                    border-width: 1px;
+                                    border-color: #FFFFFF1A;
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 5px;
+                                        Text {
+                                            text: "CPU \{root.widget-cpu}";
+                                            color: #FFFFFFCC;
+                                            font-family: Theme.font-mono;
+                                            font-size: 10.5px;
+                                        }
+                                        Rectangle {
+                                            height: 2px;
+                                            background: #FFFFFF26;
+                                            Rectangle {
+                                                width: parent.width * clamp(root.widget-cpu.to-float() / 100.0, 0.0, 1.0);
+                                                height: parent.height;
+                                                background: #FFFFFFCC;
+                                            }
+                                        }
+                                        Text {
+                                            text: "RAM \{root.widget-ram}";
+                                            color: #FFFFFFCC;
+                                            font-family: Theme.font-mono;
+                                            font-size: 10.5px;
+                                        }
+                                    }
+                                }
+                                if root.widget-weather : Rectangle {
+                                    x: 20px;
+                                    y: parent.height - self.height - 20px;
+                                    width: 180px;
+                                    height: 64px;
+                                    border-radius: 12px;
+                                    background: #060B156B;
+                                    border-width: 1px;
+                                    border-color: #FFFFFF1A;
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 2px;
+                                        alignment: center;
+                                        Text {
+                                            text: root.widget-temp;
+                                            color: #FFFFFFF2;
+                                            font-size: 15px;
+                                            font-weight: 500;
+                                        }
+                                        Text {
+                                            text: root.widget-weather-line;
+                                            color: #FFFFFF80;
+                                            font-size: 10px;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+                                if root.widget-visualizer : Rectangle {
+                                    x: parent.width - self.width - 20px;
+                                    y: parent.height - self.height - 20px;
+                                    width: 92px;
+                                    height: 44px;
+                                    border-radius: 12px;
+                                    background: #060B156B;
+                                    border-width: 1px;
+                                    border-color: #FFFFFF1A;
+                                    for i in 5 : Rectangle {
+                                        x: (parent.width - 26px) / 2 + i * 6px;
+                                        y: parent.height - 8px - max(3px, 28px * clamp(root.widget-bars[i], 0.0, 1.0));
+                                        width: 2px;
+                                        height: max(3px, 28px * clamp(root.widget-bars[i], 0.0, 1.0));
+                                        border-radius: 1px;
+                                        background: #FFFFFFBF;
+                                    }
+                                }
+                            }
+
+                            // Paused banner
+                            if root.paused : Rectangle {
+                                width: parent.width;
+                                height: parent.height;
+                                background: #05091199;
+                                Rectangle {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    width: 132px;
+                                    height: 32px;
+                                    border-radius: 16px;
+                                    background: #FFFFFF12;
+                                    border-width: 1px;
+                                    border-color: #FFFFFF24;
+                                    Text {
+                                        text: "Engine paused";
+                                        color: #FFFFFFD9;
+                                        font-size: 12px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ---- Tab panels ----
+                    if root.tab == 0 : VerticalLayout {
+                        spacing: 10px;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            // Wallpaper card
+                            GlassRow {
+                                height: 96px;
+                                horizontal-stretch: 1.0;
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 6px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        VerticalLayout {
+                                            spacing: 2px;
+                                            horizontal-stretch: 1.0;
+                                            Text { text: "Wallpaper"; color: #F2F6FCEB; font-size: 13px; font-weight: 500; }
+                                            Text { text: root.ov-wallpaper-desc; color: #F2F6FC73; font-size: 11.5px; }
+                                        }
+                                        Toggle { checked: root.module-wallpaper; toggled(v) => { root.module-wallpaper-toggled(v); } }
+                                    }
+                                    Text {
+                                        text: "Configure →";
+                                        color: #F2F6FC8C;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                    }
+                                    TouchArea { clicked => { root.jump-tab(1); } }
+                                }
+                            }
+                            // Taskbar card
+                            GlassRow {
+                                height: 96px;
+                                horizontal-stretch: 1.0;
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 6px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        VerticalLayout {
+                                            spacing: 2px;
+                                            horizontal-stretch: 1.0;
+                                            Text { text: "Taskbar"; color: #F2F6FCEB; font-size: 13px; font-weight: 500; }
+                                            Text { text: root.ov-taskbar-desc; color: #F2F6FC73; font-size: 11.5px; }
+                                        }
+                                        Toggle { checked: root.module-taskbar; toggled(v) => { root.module-taskbar-toggled(v); } }
+                                    }
+                                    Text {
+                                        text: "Configure →";
+                                        color: #F2F6FC8C;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                    }
+                                    TouchArea { clicked => { root.jump-tab(2); } }
+                                }
+                            }
+                            // Island card
+                            GlassRow {
+                                height: 96px;
+                                horizontal-stretch: 1.0;
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 6px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        VerticalLayout {
+                                            spacing: 2px;
+                                            horizontal-stretch: 1.0;
+                                            Text { text: "Dynamic Island"; color: #F2F6FCEB; font-size: 13px; font-weight: 500; }
+                                            Text { text: root.ov-island-desc; color: #F2F6FC73; font-size: 11.5px; }
+                                        }
+                                        Toggle { checked: root.island-enabled; toggled(v) => { root.island-toggled(v); } }
+                                    }
+                                    Text {
+                                        text: "Configure →";
+                                        color: #F2F6FC8C;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                    }
+                                    TouchArea { clicked => { root.jump-tab(3); } }
+                                }
+                            }
+                            // Widgets card
+                            GlassRow {
+                                height: 96px;
+                                horizontal-stretch: 1.0;
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 6px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        VerticalLayout {
+                                            spacing: 2px;
+                                            horizontal-stretch: 1.0;
+                                            Text { text: "Widgets"; color: #F2F6FCEB; font-size: 13px; font-weight: 500; }
+                                            Text { text: root.ov-widgets-desc; color: #F2F6FC73; font-size: 11.5px; }
+                                        }
+                                        Toggle { checked: root.module-widgets; toggled(v) => { root.module-widgets-toggled(v); } }
+                                    }
+                                    Text {
+                                        text: "Configure →";
+                                        color: #F2F6FC8C;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                    }
+                                    TouchArea { clicked => { root.jump-tab(4); } }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.tab == 1 : VerticalLayout {
+                        spacing: 12px;
+                        HorizontalLayout {
+                            spacing: 12px;
+                            // Scene tiles
+                            for i in 5 : ChoiceTile {
+                                title: root.scene-names[i];
+                                subtitle: root.scene-subs[i];
+                                active: root.scene-index == i;
+                                horizontal-stretch: 1.0;
+                                clicked => { root.scene-chosen(i); }
+                            }
+                        }
+                        SliderRow {
+                            label: "Speed";
+                            value-text: root.speed-text;
+                            value: root.scene-speed;
+                            minimum: 0.2;
+                            maximum: 2.5;
+                            step: 0.1;
+                            changed(v) => { root.scene-speed = v; root.speed-changed(v); }
+                        }
+                        SliderRow {
+                            label: "Blur";
+                            value-text: root.blur-text;
+                            value: root.scene-blur;
+                            minimum: 0;
+                            maximum: 16;
+                            step: 1;
+                            changed(v) => { root.scene-blur = v; root.blur-changed(v); }
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            alignment: center;
+                            Text {
+                                text: "Frame Limit";
+                                color: Theme.ink;
+                                font-size: 12px;
+                                width: 110px;
+                                vertical-alignment: center;
+                            }
+                            Segmented {
+                                width: 220px;
+                                options: ["30 fps", "60 fps", "120 fps"];
+                                current: root.frame-limit == 30 ? 0 : (root.frame-limit == 60 ? 1 : 2);
+                                chosen(i) => { root.frame-chosen(i == 0 ? 30 : (i == 1 ? 60 : 120)); }
+                            }
+                        }
+                        GlassRow {
+                            height: 46px;
                             HorizontalLayout {
                                 padding-left: 14px;
-                                padding-right: 10px;
+                                padding-right: 8px;
                                 spacing: 10px;
+                                alignment: center;
+                                Text {
+                                    text: "Wallpaper Library";
+                                    color: #F2F6FCEB;
+                                    font-size: 12.5px;
+                                    font-weight: 500;
+                                    horizontal-stretch: 1.0;
+                                    vertical-alignment: center;
+                                }
+                                PillButton {
+                                    text: "+  Add wallpaper";
+                                    width: 132px;
+                                    clicked => { root.add-clicked(); }
+                                }
+                            }
+                        }
+                        if root.rows.length == 0 : GlassRow {
+                            height: 64px;
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 2px;
+                                Text { text: "No wallpapers yet"; color: #F2F6FCCC; font-size: 12px; font-weight: 500; horizontal-alignment: center; }
+                                Text { text: "Add an MP4, GIF or image and it will play behind your desktop icons."; color: #F2F6FC66; font-size: 10.5px; horizontal-alignment: center; }
+                            }
+                        }
+                        for row in root.rows : GlassRow {
+                            height: 50px;
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 8px;
+                                spacing: 10px;
+                                alignment: center;
                                 VerticalLayout {
                                     alignment: center;
                                     spacing: 1px;
                                     horizontal-stretch: 1.0;
-                                    Text { text: row.name; color: #f3f4f6; font-size: 14px; font-weight: 600; overflow: elide; }
-                                    Text { text: row.path; color: #77808f; font-size: 11px; overflow: elide; }
+                                    Text { text: row.name; color: #F2F6FCEB; font-size: 12px; font-weight: 500; overflow: elide; }
+                                    Text { text: row.path; color: #F2F6FC66; font-size: 10px; overflow: elide; }
                                 }
                                 if row.active : Rectangle {
-                                    width: 58px;
+                                    width: 54px;
                                     height: 22px;
                                     border-radius: 11px;
-                                    background: #14532d;
-                                    Text { text: "Active"; color: #86efac; font-size: 11px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                                    background: #14532D;
+                                    Text { text: "Active"; color: #86EFAC; font-size: 10px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
                                 }
-                                if !row.active : PillButton { label: "Play"; width: 66px; height: 30px; clicked => { root.select(row.path); } }
-                                PillButton { label: "Remove"; danger: true; width: 78px; height: 30px; clicked => { root.remove(row.path); } }
+                                if !row.active : PillButton { text: "Play"; width: 58px; clicked => { root.select(row.path); } }
+                                PillButton { text: "Remove"; width: 72px; clicked => { root.remove(row.path); } }
                             }
                         }
-                    }
-                }
-            }
-        }
-
-        // Desktop clock
-        Rectangle {
-            height: 210px;
-            border-radius: 12px;
-            background: #161a21;
-            border-width: 1px;
-            border-color: #232936;
-            HorizontalLayout {
-                padding: 14px;
-                spacing: 14px;
-                alignment: center;
-
-                // Live mini-desktop preview; drag the clock to place it.
-                Rectangle {
-                    width: 320px;
-                    height: 180px;
-                    border-radius: 10px;
-                    background: #0b0e14;
-                    border-width: 1px;
-                    border-color: #2a3140;
-                    clip: true;
-
-                    Rectangle {
-                        x: (parent.width - root.preview-w) / 2;
-                        y: (parent.height - root.preview-h) / 2;
-                        width: root.preview-w;
-                        height: root.preview-h;
-                        background: @linear-gradient(135deg, #25304f 0%, #3b4a72 50%, #151d32 100%);
-
-                        Rectangle {
-                            y: parent.height - 7px;
-                            width: parent.width;
-                            height: 7px;
-                            background: #0f172acc;
-                        }
-                        ClockView {
-                            x: parent.width / 2 + root.clock-effective-x * root.preview-fit * 1px - (1100px * root.preview-clock-scale) / 2;
-                            y: parent.height / 2 + root.clock-effective-y * root.preview-fit * 1px - (310px * root.preview-clock-scale) / 2;
-                            scale: root.preview-clock-scale;
-                            day: root.clock-day;
-                            date-text: root.clock-date;
-                            time-text: root.clock-time;
-                            day-font: root.clock-day-font;
-                        }
-                        ta := TouchArea {
-                            pointer-event(e) => {
-                                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
-                                    root.drag-start-x = root.clock-effective-x;
-                                    root.drag-start-y = root.clock-effective-y;
-                                }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: center;
+                            Text {
+                                text: "Fit";
+                                color: Theme.ink;
+                                font-size: 12px;
+                                width: 110px;
+                                vertical-alignment: center;
                             }
-                            moved => {
-                                if (self.pressed) {
-                                    root.clock-x = clamp(root.drag-start-x + (self.mouse-x - self.pressed-x) / 1px / root.preview-fit, -root.clock-limit-x, root.clock-limit-x);
-                                    root.clock-y = clamp(root.drag-start-y + (self.mouse-y - self.pressed-y) / 1px / root.preview-fit, -root.clock-limit-y, root.clock-limit-y);
-                                    root.clock-moved(root.clock-x, root.clock-y);
-                                }
+                            Segmented {
+                                width: 260px;
+                                options: root.fit-labels;
+                                current: root.fit-index;
+                                chosen(i) => { root.fit-changed(i); }
                             }
                         }
-                    }
-                }
-
-                VerticalLayout {
-                    horizontal-stretch: 1.0;
-                    alignment: center;
-                    spacing: 10px;
-                    Text { text: "Desktop clock"; color: #cbd5e1; font-size: 13px; font-weight: 600; }
-                    HorizontalLayout {
-                        spacing: 14px;
-                        CheckBox { text: "Show clock"; checked <=> root.clock-enabled; toggled => { root.clock-toggled(root.clock-enabled); } }
-                        CheckBox { text: "24-hour"; checked <=> root.clock-24h; toggled => { root.clock-24h-toggled(root.clock-24h); } }
-                    }
-                    HorizontalLayout {
-                        spacing: 10px;
-                        Text { text: "Date"; color: #8b93a1; font-size: 12px; vertical-alignment: center; width: 34px; }
-                        PillButton {
-                            label: root.clock-dateformat-labels[root.clock-dateformat-index];
-                            height: 30px;
-                            horizontal-stretch: 1.0;
-                            clicked => {
-                                root.clock-dateformat-index = root.clock-dateformat-index + 1;
-                                if root.clock-dateformat-index >= root.clock-dateformat-labels.length {
-                                    root.clock-dateformat-index = 0;
-                                }
-                                root.clock-dateformat-changed(root.clock-dateformat-index);
-                            }
+                        Text {
+                            text: "\{root.status} · Active: \{root.active-name}";
+                            color: root.status-error ? Theme.danger : #F2F6FC80;
+                            font-size: 10.5px;
                         }
                     }
-                    HorizontalLayout {
-                        spacing: 10px;
-                        Text { text: "Size"; color: #8b93a1; font-size: 12px; vertical-alignment: center; width: 34px; }
-                        Slider {
-                            minimum: 50;
-                            maximum: 200;
+
+                    if root.tab == 2 : VerticalLayout {
+                        spacing: 12px;
+                        Text { text: "Taskbar Material"; color: Theme.ink; font-size: 15px; font-weight: 500; }
+                        Text { text: "Ubah mode transparansi, tint warna, atau gaya floating dock."; color: Theme.ink-dim; font-size: 11.5px; }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            for i in 4 : ChoiceTile {
+                                title: root.taskbar-mode-labels[i];
+                                subtitle: i == 0 ? "Transparan tipis" : (i == 1 ? "Blur halus" : (i == 2 ? "Kaca akrilik" : "Solid gelap"));
+                                active: root.module-taskbar && root.taskbar-mode == i + 1;
+                                horizontal-stretch: 1.0;
+                                clicked => { root.taskbar-mode-chosen(i + 1); }
+                            }
+                        }
+                        SliderRow {
+                            label: "Tint Opacity";
+                            value-text: root.opacity-text;
+                            value: root.taskbar-opacity;
+                            minimum: 0;
+                            maximum: 95;
                             step: 5;
-                            value: root.clock-scale;
-                            changed(v) => {
-                                root.clock-scale = v;
-                                root.clock-scale-changed(v);
+                            changed(v) => { root.taskbar-opacity = v; root.taskbar-opacity-changed(v); }
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            alignment: center;
+                            Text {
+                                text: "Tint Tone";
+                                color: Theme.ink;
+                                font-size: 12px;
+                                width: 110px;
+                                vertical-alignment: center;
+                            }
+                            for i in 5 : Rectangle {
+                                width: 24px;
+                                height: 24px;
+                                border-radius: 12px;
+                                background: root.tint-colors[i];
+                                border-width: root.taskbar-tint-index == i ? 2px : 1px;
+                                border-color: root.taskbar-tint-index == i ? #FFFFFFCC : #FFFFFF33;
+                                TouchArea { clicked => { root.taskbar-tint-chosen(i); } }
                             }
                         }
-                        Text { text: "\{round(root.clock-scale)}%"; color: #cbd5e1; font-size: 12px; font-weight: 600; vertical-alignment: center; horizontal-alignment: right; width: 42px; }
+                        GlassRow {
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 12px;
+                                spacing: 10px;
+                                alignment: center;
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    horizontal-stretch: 1.0;
+                                    Text { text: "Floating Dock"; color: #F2F6FCE6; font-size: 12.5px; font-weight: 500; }
+                                    Text { text: "Bentuk dock melayang membulat"; color: #F2F6FC66; font-size: 11px; }
+                                }
+                                Toggle { checked: root.taskbar-floating; toggled(v) => { root.taskbar-floating-toggled(v); } }
+                            }
+                        }
+                        GlassRow {
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 12px;
+                                spacing: 10px;
+                                alignment: center;
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    horizontal-stretch: 1.0;
+                                    Text { text: "Top Hairline"; color: #F2F6FCE6; font-size: 12.5px; font-weight: 500; }
+                                    Text { text: "Garis tepi kaca tipis di atas taskbar"; color: #F2F6FC66; font-size: 11px; }
+                                }
+                                Toggle { checked: root.taskbar-border; toggled(v) => { root.taskbar-border-toggled(v); } }
+                            }
+                        }
                     }
-                    Text { text: "Drag the clock in the preview to move it on your desktop"; color: #6b7280; font-size: 11px; }
+
+                    if root.tab == 3 : VerticalLayout {
+                        spacing: 12px;
+                        Text { text: "Dynamic Island"; color: Theme.ink; font-size: 15px; font-weight: 500; }
+                        Text { text: "Ubah state aktif, posisi layar, dan jarak dari tepi atas."; color: Theme.ink-dim; font-size: 11.5px; }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            for i in 3 : ChoiceTile {
+                                title: root.island-mode-labels[i];
+                                subtitle: root.island-mode-subs[i];
+                                active: root.island-mode == i;
+                                horizontal-stretch: 1.0;
+                                clicked => { root.island-mode-chosen(i); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            alignment: center;
+                            Text {
+                                text: "Alignment";
+                                color: Theme.ink;
+                                font-size: 12px;
+                                width: 110px;
+                                vertical-alignment: center;
+                            }
+                            Segmented {
+                                width: 260px;
+                                options: root.align-labels;
+                                current: root.island-align;
+                                chosen(i) => { root.island-align-chosen(i); }
+                            }
+                        }
+                        SliderRow {
+                            label: "Top Offset";
+                            value-text: root.offset-text;
+                            value: root.island-offset;
+                            minimum: 4;
+                            maximum: 32;
+                            step: 2;
+                            changed(v) => { root.island-offset = v; root.island-offset-changed(v); }
+                        }
+                        GlassRow {
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 12px;
+                                spacing: 10px;
+                                alignment: center;
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    horizontal-stretch: 1.0;
+                                    Text { text: "Island Module"; color: #F2F6FCE6; font-size: 12.5px; font-weight: 500; }
+                                    Text { text: "Tampilkan pill Dynamic Island di layar"; color: #F2F6FC66; font-size: 11px; }
+                                }
+                                Toggle { checked: root.island-enabled; toggled(v) => { root.island-toggled(v); } }
+                            }
+                        }
+                    }
+
+                    if root.tab == 4 : VerticalLayout {
+                        spacing: 12px;
+                        Text { text: "Desktop Widgets"; color: Theme.ink; font-size: 15px; font-weight: 500; }
+                        Text { text: "Overlay opsional. Default dinonaktifkan pada My Desktop agar tidak menumpuk jam asli."; color: Theme.ink-dim; font-size: 11.5px; }
+                        GlassRow {
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 12px;
+                                spacing: 10px;
+                                alignment: center;
+                                Text {
+                                    text: "Widgets Module";
+                                    color: #F2F6FCE6;
+                                    font-size: 12.5px;
+                                    font-weight: 500;
+                                    horizontal-stretch: 1.0;
+                                    vertical-alignment: center;
+                                }
+                                Toggle { checked: root.module-widgets; toggled(v) => { root.module-widgets-toggled(v); } }
+                            }
+                        }
+                        GlassRow {
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 12px;
+                                spacing: 10px;
+                                alignment: center;
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    horizontal-stretch: 1.0;
+                                    Text { text: "Clock & Date"; color: #F2F6FCE6; font-size: 12.5px; font-weight: 500; }
+                                    Text { text: "Top left"; color: #F2F6FC66; font-size: 11px; }
+                                }
+                                Toggle { checked: root.widget-clock; toggled(v) => { root.widget-clock-toggled(v); } }
+                            }
+                        }
+                        GlassRow {
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 12px;
+                                spacing: 10px;
+                                alignment: center;
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    horizontal-stretch: 1.0;
+                                    Text { text: "System Counters"; color: #F2F6FCE6; font-size: 12.5px; font-weight: 500; }
+                                    Text { text: "CPU & RAM readout"; color: #F2F6FC66; font-size: 11px; }
+                                }
+                                Toggle { checked: root.widget-telemetry; toggled(v) => { root.widget-telemetry-toggled(v); } }
+                            }
+                        }
+                        GlassRow {
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 12px;
+                                spacing: 10px;
+                                alignment: center;
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    horizontal-stretch: 1.0;
+                                    Text { text: "Weather"; color: #F2F6FCE6; font-size: 12.5px; font-weight: 500; }
+                                    Text { text: "Bottom left"; color: #F2F6FC66; font-size: 11px; }
+                                }
+                                Toggle { checked: root.widget-weather; toggled(v) => { root.widget-weather-toggled(v); } }
+                            }
+                        }
+                        GlassRow {
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 12px;
+                                spacing: 10px;
+                                alignment: center;
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    horizontal-stretch: 1.0;
+                                    Text { text: "Visualizer"; color: #F2F6FCE6; font-size: 12.5px; font-weight: 500; }
+                                    Text { text: "Minimal bars"; color: #F2F6FC66; font-size: 11px; }
+                                }
+                                Toggle { checked: root.widget-visualizer; toggled(v) => { root.widget-visualizer-toggled(v); } }
+                            }
+                        }
+                        SliderRow {
+                            label: "Overlay Opacity";
+                            value-text: root.widget-opacity-text;
+                            value: root.widget-opacity;
+                            minimum: 25;
+                            maximum: 100;
+                            step: 5;
+                            changed(v) => { root.widget-opacity = v; root.widget-opacity-changed(v); }
+                        }
+
+                        // Desktop Clock pane (Mond clock + drag preview).
+                        GlassRow {
+                            height: 224px;
+                            HorizontalLayout {
+                                padding: 14px;
+                                spacing: 14px;
+                                alignment: center;
+
+                                Rectangle {
+                                    width: 320px;
+                                    height: 180px;
+                                    border-radius: 10px;
+                                    background: #0B0E14;
+                                    border-width: 1px;
+                                    border-color: #FFFFFF1A;
+                                    clip: true;
+
+                                    Rectangle {
+                                        x: (parent.width - root.preview-w) / 2;
+                                        y: (parent.height - root.preview-h) / 2;
+                                        width: root.preview-w;
+                                        height: root.preview-h;
+                                        background: @linear-gradient(135deg, #25304F 0%, #3B4A72 50%, #151D32 100%);
+
+                                        Rectangle {
+                                            y: parent.height - 7px;
+                                            width: parent.width;
+                                            height: 7px;
+                                            background: #0F172ACC;
+                                        }
+                                        ClockView {
+                                            x: parent.width / 2 + root.clock-effective-x * root.preview-fit * 1px - (1100px * root.preview-clock-scale) / 2;
+                                            y: parent.height / 2 + root.clock-effective-y * root.preview-fit * 1px - (310px * root.preview-clock-scale) / 2;
+                                            scale: root.preview-clock-scale;
+                                            day: root.clock-day;
+                                            date-text: root.clock-date;
+                                            time-text: root.clock-time;
+                                            day-font: root.clock-day-font;
+                                        }
+                                        ta := TouchArea {
+                                            pointer-event(e) => {
+                                                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                                                    root.drag-start-x = root.clock-effective-x;
+                                                    root.drag-start-y = root.clock-effective-y;
+                                                }
+                                            }
+                                            moved => {
+                                                if (self.pressed) {
+                                                    root.clock-x = clamp(root.drag-start-x + (self.mouse-x - self.pressed-x) / 1px / root.preview-fit, -root.clock-limit-x, root.clock-limit-x);
+                                                    root.clock-y = clamp(root.drag-start-y + (self.mouse-y - self.pressed-y) / 1px / root.preview-fit, -root.clock-limit-y, root.clock-limit-y);
+                                                    root.clock-moved(root.clock-x, root.clock-y);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1.0;
+                                    alignment: center;
+                                    spacing: 10px;
+                                    Text { text: "Desktop Clock"; color: #F2F6FCEB; font-size: 13px; font-weight: 500; }
+                                    HorizontalLayout {
+                                        spacing: 18px;
+                                        alignment: center;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: center;
+                                            Text { text: "Show clock"; color: Theme.ink; font-size: 12px; vertical-alignment: center; }
+                                            Toggle { checked: root.clock-enabled; toggled(v) => { root.clock-toggled(v); } }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: center;
+                                            Text { text: "24-hour"; color: Theme.ink; font-size: 12px; vertical-alignment: center; }
+                                            Toggle { checked: root.clock-24h; toggled(v) => { root.clock-24h-toggled(v); } }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        alignment: center;
+                                        Text { text: "Date"; color: Theme.ink-dim; font-size: 12px; width: 44px; vertical-alignment: center; }
+                                        PillButton {
+                                            text: root.clock-dateformat-labels[root.clock-dateformat-index];
+                                            horizontal-stretch: 1.0;
+                                            clicked => {
+                                                root.clock-dateformat-index = root.clock-dateformat-index >= 3 ? 0 : root.clock-dateformat-index + 1;
+                                                root.clock-dateformat-changed(root.clock-dateformat-index);
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        alignment: center;
+                                        Text { text: "Size"; color: Theme.ink-dim; font-size: 12px; width: 44px; vertical-alignment: center; }
+                                        TouchArea {
+                                            height: 20px;
+                                            horizontal-stretch: 1.0;
+                                            pointer-event(e) => {
+                                                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                                                    root.clock-scale = clamp(round((50 + clamp((self.mouse-x - 6.5px) / max(1px, self.width - 13px), 0.0, 1.0) * 150) / 5) * 5, 50, 200);
+                                                    root.clock-scale-changed(root.clock-scale);
+                                                }
+                                            }
+                                            moved => {
+                                                if (self.pressed) {
+                                                    root.clock-scale = clamp(round((50 + clamp((self.mouse-x - 6.5px) / max(1px, self.width - 13px), 0.0, 1.0) * 150) / 5) * 5, 50, 200);
+                                                    root.clock-scale-changed(root.clock-scale);
+                                                }
+                                            }
+                                            Rectangle {
+                                                x: 0;
+                                                y: (parent.height - self.height) / 2;
+                                                width: parent.width;
+                                                height: 3px;
+                                                border-radius: 1.5px;
+                                                background: #FFFFFF24;
+                                            }
+                                            Rectangle {
+                                                x: clamp((root.clock-scale - 50) / 150, 0.0, 1.0) * (parent.width - 13px);
+                                                y: (parent.height - 13px) / 2;
+                                                width: 13px;
+                                                height: 13px;
+                                                border-radius: 6.5px;
+                                                background: #F1F5FA;
+                                            }
+                                        }
+                                        Text {
+                                            text: root.clock-scale-text;
+                                            color: Theme.ink-dim;
+                                            font-family: Theme.font-mono;
+                                            font-size: 10.5px;
+                                            width: 42px;
+                                            horizontal-alignment: right;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    Text { text: "Drag the clock in the preview to move it on your desktop"; color: #F2F6FC59; font-size: 10.5px; }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.tab == 5 : VerticalLayout {
+                        spacing: 12px;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            GlassRow {
+                                height: 84px;
+                                horizontal-stretch: 1.0;
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 4px;
+                                    alignment: center;
+                                    CardLabel { text: "Memory"; }
+                                    Text { text: root.mem-card; color: Theme.ink; font-size: 20px; font-weight: 500; }
+                                }
+                            }
+                            GlassRow {
+                                height: 84px;
+                                horizontal-stretch: 1.0;
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 4px;
+                                    alignment: center;
+                                    CardLabel { text: "CPU Load"; }
+                                    Text { text: root.cpu-card; color: Theme.ink; font-size: 20px; font-weight: 500; }
+                                }
+                            }
+                            GlassRow {
+                                height: 84px;
+                                horizontal-stretch: 1.0;
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 4px;
+                                    alignment: center;
+                                    CardLabel { text: "Runtime"; }
+                                    Text { text: "Native"; color: Theme.ink; font-size: 20px; font-weight: 500; }
+                                }
+                            }
+                        }
+
+                        // Live telemetry chart
+                        GlassRow {
+                            height: 292px;
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 10px;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: center;
+                                    Text { text: "Live Telemetry"; color: #F2F6FCEB; font-size: 13px; font-weight: 500; vertical-alignment: center; }
+                                    Text { text: "5s interval"; color: #F2F6FC66; font-family: Theme.font-mono; font-size: 10px; vertical-alignment: center; }
+                                    Rectangle { horizontal-stretch: 1.0; }
+                                    Text { text: "RAM"; color: #E2ECF8D9; font-family: Theme.font-mono; font-size: 10px; vertical-alignment: center; }
+                                    Text { text: "CPU"; color: #8CA8CCA6; font-family: Theme.font-mono; font-size: 10px; vertical-alignment: center; }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    vertical-stretch: 1.0;
+                                    // RAM tick labels (left)
+                                    Rectangle {
+                                        width: 54px;
+                                        for t[i] in root.ram-tick-text : Text {
+                                            y: root.ram-tick-y[i] / max(1, root.chart-h) * parent.height - 6px;
+                                            text: t;
+                                            color: #DCE8F88C;
+                                            font-family: Theme.font-mono;
+                                            font-size: 10px;
+                                            width: parent.width;
+                                            horizontal-alignment: right;
+                                        }
+                                    }
+                                    // Plot area
+                                    Rectangle {
+                                        horizontal-stretch: 1.0;
+                                        background: transparent;
+                                        chart-area := Rectangle {
+                                            x: 0;
+                                            y: 0;
+                                            width: parent.width;
+                                            height: parent.height;
+                                            // Horizontal grid (RAM axis only)
+                                            for i in 5 : Rectangle {
+                                                x: 0;
+                                                y: parent.height * i / 4;
+                                                width: parent.width;
+                                                height: 1px;
+                                                background: #FFFFFF0D;
+                                            }
+                                            // Vertical grid
+                                            for i in 7 : Rectangle {
+                                                x: parent.width * i / 6;
+                                                y: 0;
+                                                width: 1px;
+                                                height: parent.height;
+                                                background: #FFFFFF0A;
+                                            }
+                                            Path {
+                                                x: 0;
+                                                y: 0;
+                                                width: parent.width;
+                                                height: parent.height;
+                                                viewbox-width: root.chart-w;
+                                                viewbox-height: root.chart-h;
+                                                fit: fill;
+                                                commands: root.ram-fill;
+                                                fill: #E2ECF814;
+                                                stroke: transparent;
+                                            }
+                                            Path {
+                                                x: 0;
+                                                y: 0;
+                                                width: parent.width;
+                                                height: parent.height;
+                                                viewbox-width: root.chart-w;
+                                                viewbox-height: root.chart-h;
+                                                fit: fill;
+                                                commands: root.ram-line;
+                                                stroke: #E2ECF8D9;
+                                                stroke-width: 1.6px;
+                                                fill: transparent;
+                                            }
+                                            Path {
+                                                x: 0;
+                                                y: 0;
+                                                width: parent.width;
+                                                height: parent.height;
+                                                viewbox-width: root.chart-w;
+                                                viewbox-height: root.chart-h;
+                                                fit: fill;
+                                                commands: root.cpu-dash;
+                                                stroke: #8CA8CCA6;
+                                                stroke-width: 1.4px;
+                                                fill: transparent;
+                                            }
+                                        }
+                                    }
+                                    // CPU tick labels (right)
+                                    Rectangle {
+                                        width: 40px;
+                                        for t[i] in root.cpu-tick-text : Text {
+                                            y: root.cpu-tick-y[i] / max(1, root.chart-h) * parent.height - 6px;
+                                            text: t;
+                                            color: #8CA8CC8C;
+                                            font-family: Theme.font-mono;
+                                            font-size: 10px;
+                                            width: parent.width;
+                                        }
+                                    }
+                                }
+                                // Time labels
+                                HorizontalLayout {
+                                    padding-left: 62px;
+                                    padding-right: 48px;
+                                    for i in 12 : Text {
+                                        text: i == 0 ? "-60s" : (i == 11 ? "-5s" : "");
+                                        color: #F2F6FC61;
+                                        font-family: Theme.font-mono;
+                                        font-size: 10px;
+                                        horizontal-stretch: 1.0;
+                                        horizontal-alignment: i == 0 ? left : right;
+                                    }
+                                }
+                            }
+                        }
+
+                        GlassRow {
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 12px;
+                                spacing: 10px;
+                                alignment: center;
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    horizontal-stretch: 1.0;
+                                    Text { text: "Pause on Fullscreen"; color: #F2F6FCE6; font-size: 12.5px; font-weight: 500; }
+                                    Text { text: "Hentikan animasi saat bermain game"; color: #F2F6FC66; font-size: 11px; }
+                                }
+                                Toggle { checked: root.pause-on-fullscreen; toggled(v) => { root.pause-on-fullscreen-toggled(v); } }
+                            }
+                        }
+                        GlassRow {
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 12px;
+                                spacing: 10px;
+                                alignment: center;
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    horizontal-stretch: 1.0;
+                                    Text { text: "Launch at Startup"; color: #F2F6FCE6; font-size: 12.5px; font-weight: 500; }
+                                    Text { text: "Mulai senyap di system tray"; color: #F2F6FC66; font-size: 11px; }
+                                }
+                                Toggle { checked: root.autostart; toggled(v) => { root.autostart-toggled(v); } }
+                            }
+                        }
+                    }
                 }
             }
         }
+    }
 
-        // Playback + options
-        Rectangle {
-            height: 112px;
-            border-radius: 12px;
-            background: #161a21;
-            border-width: 1px;
-            border-color: #232936;
-            VerticalLayout {
-                padding: 14px;
-                spacing: 12px;
-                HorizontalLayout {
-                    spacing: 10px;
-                    Text { text: "Fit mode"; color: #cbd5e1; font-size: 13px; vertical-alignment: center; width: 78px; }
-                    for label[idx] in root.fit-labels : PillButton {
-                        label: label;
-                        accent: idx == root.fit-index;
-                        height: 32px;
-                        horizontal-stretch: 1.0;
-                        clicked => { root.fit-index = idx; root.fit-changed(idx); }
-                    }
-                }
-                HorizontalLayout {
-                    spacing: 22px;
-                    CheckBox { text: "Pause"; checked <=> root.paused; toggled => { root.pause-toggled(root.paused); } }
-                    CheckBox { text: "Dynamic Island"; checked <=> root.island-enabled; toggled => { root.island-toggled(root.island-enabled); } }
-                    CheckBox { text: "Start with Windows"; checked <=> root.autostart; toggled => { root.autostart-toggled(root.autostart); } }
-                }
-            }
+    // ---- Toast (bottom-center) ----
+    if root.toast-text != "" : Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - 58px;
+        width: 280px;
+        height: 32px;
+        border-radius: 16px;
+        background: #0B1220E6;
+        border-width: 1px;
+        border-color: #FFFFFF24;
+        Text {
+            x: 14px;
+            width: parent.width - 28px;
+            height: parent.height;
+            text: root.toast-text;
+            color: #F2F6FCF2;
+            font-size: 11.5px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
         }
-
-        Text { text: "Closing this window hides it to the tray. Right-click the tray icon to quit."; color: #6b7280; font-size: 12px; horizontal-alignment: center; }
     }
 }
