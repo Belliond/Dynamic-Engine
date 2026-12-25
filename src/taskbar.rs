@@ -1,9 +1,9 @@
 //! Background thread that injects `explorer_tap.dll` into Explorer and asks it
-//! to clear the taskbar XAML background. Retries after Explorer restarts.
+//! to restyle the taskbar XAML background. Retries after Explorer restarts.
 
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,82 @@ const INJECT_TIMEOUT: Duration = Duration::from_secs(15);
 // Injected too early in Explorer startup, XAML diagnostics initialization fails.
 const EXPLORER_SETTLE: Duration = Duration::from_secs(4);
 
-static MODE: AtomicU32 = AtomicU32::new(0);
+/// Taskbar appearance sent to the injected tap through `SendMessageTimeoutW`.
+///
+/// `wparam` layout: `mode_code` bits 0..3, `opacity` bits 4..10, `floating` bit 11,
+/// `border` bit 12. `lparam` keeps the tap decode order: low 32 bits RGB
+/// (`r | (g << 8) | (b << 16)`), high 32 bits caller pid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Appearance {
+    pub mode: TaskbarMode, // Off = restore Explorer
+    pub opacity: i32,      // 0..=95
+    pub tint: [u8; 3],
+    pub floating: bool,
+    pub border: bool,
+}
+
+impl Appearance {
+    pub fn from_settings(s: &crate::config::Settings) -> Self {
+        Self {
+            mode: s.effective_taskbar(),
+            opacity: s.taskbar_opacity,
+            tint: s.taskbar_tint,
+            floating: s.taskbar_floating,
+            border: s.taskbar_border,
+        }
+    }
+
+    /// Packs mode, opacity and flags into the `wparam` layout.
+    pub fn pack(&self) -> u32 {
+        let mode = pack_mode(self.mode) & 0xF;
+        let opacity = (self.opacity.clamp(0, 95) as u32) << 4;
+        let floating = (self.floating as u32) << 11;
+        let border = (self.border as u32) << 12;
+        mode | opacity | floating | border
+    }
+
+    /// Returns `(mode_code, opacity, floating, border)` from a packed `wparam`.
+    pub fn unpack(w: u32) -> (u32, i32, bool, bool) {
+        let mode = w & 0xF;
+        let opacity = ((w >> 4) & 0x7F) as i32;
+        let floating = (w >> 11) & 1 != 0;
+        let border = (w >> 12) & 1 != 0;
+        (mode, opacity, floating, border)
+    }
+}
+
+/// Packs a mode into its 4-bit wire code: Off=0, Clear=1, Blur=2, Acrylic=3, Opaque=4.
+pub fn pack_mode(mode: TaskbarMode) -> u32 {
+    match mode {
+        TaskbarMode::Off => 0,
+        TaskbarMode::Clear => 1,
+        TaskbarMode::Blur => 2,
+        TaskbarMode::Acrylic => 3,
+        TaskbarMode::Opaque => 4,
+    }
+}
+
+/// Solid fill alpha for Clear/Opaque, or the tint opacity for Blur/Acrylic, in 0..=255.
+pub fn effective_alpha(mode: TaskbarMode, opacity: i32) -> u8 {
+    let pct = match mode {
+        TaskbarMode::Off => return 0,
+        TaskbarMode::Clear => opacity.clamp(0, 15),
+        TaskbarMode::Opaque => return 240,
+        TaskbarMode::Blur | TaskbarMode::Acrylic => opacity.clamp(0, 100),
+    };
+    ((pct as f64 / 100.0) * 255.0).round() as u8
+}
+
+/// Packs a tint into the `lparam` low word: `rgb = r | (g << 8) | (b << 16)`.
+fn pack_rgb(tint: [u8; 3]) -> u32 {
+    tint[0] as u32 | (tint[1] as u32) << 8 | (tint[2] as u32) << 16
+}
+
+static PACKED: AtomicU32 = AtomicU32::new(0);
+/// Packed `lparam` low word (`r | g << 8 | b << 16`); `wparam` does not carry the tint.
+static RGB: AtomicU32 = AtomicU32::new(0);
+static WAKE_LOCK: Mutex<()> = Mutex::new(());
+static WAKE: Condvar = Condvar::new();
 static STOP: AtomicBool = AtomicBool::new(false);
 static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
@@ -38,10 +113,15 @@ fn log(msg: &str) {
     }
 }
 
-pub fn start(mode: TaskbarMode) {
+pub fn start(appearance: Appearance) {
     let _ = std::fs::remove_file(std::env::temp_dir().join("dynamic_engine_tap.log"));
-    MODE.store(mode_code(mode), Ordering::SeqCst);
-    STOP.store(false, Ordering::SeqCst);
+    {
+        let _guard = lock(&WAKE_LOCK);
+        PACKED.store(appearance.pack(), Ordering::SeqCst);
+        RGB.store(pack_rgb(appearance.tint), Ordering::SeqCst);
+        STOP.store(false, Ordering::SeqCst);
+        WAKE.notify_all();
+    }
     let mut slot = lock(&THREAD);
     if slot.is_some() {
         return;
@@ -55,21 +135,20 @@ pub fn start(mode: TaskbarMode) {
     }
 }
 
-pub fn set_mode(mode: TaskbarMode) {
-    MODE.store(mode_code(mode), Ordering::SeqCst);
-}
-
-fn mode_code(mode: TaskbarMode) -> u32 {
-    // Interim mapping until the Task 3 `Appearance`/`pack_mode` rewrite.
-    match mode {
-        TaskbarMode::Off => 0,
-        TaskbarMode::Clear | TaskbarMode::Opaque => 1,
-        TaskbarMode::Blur | TaskbarMode::Acrylic => 2,
-    }
+/// Stores a new appearance and wakes the worker so it applies immediately.
+pub fn apply(appearance: Appearance) {
+    let _guard = lock(&WAKE_LOCK);
+    PACKED.store(appearance.pack(), Ordering::SeqCst);
+    RGB.store(pack_rgb(appearance.tint), Ordering::SeqCst);
+    WAKE.notify_all();
 }
 
 pub fn shutdown() {
-    STOP.store(true, Ordering::SeqCst);
+    {
+        let _guard = lock(&WAKE_LOCK);
+        STOP.store(true, Ordering::SeqCst);
+        WAKE.notify_all();
+    }
     let handle = lock(&THREAD).take();
     if let Some(handle) = handle {
         let _ = handle.join();
@@ -88,6 +167,29 @@ fn pause(duration: Duration) {
     }
 }
 
+/// Waits up to `duration` for `apply`/`shutdown`, returning early as soon as the
+/// stored appearance changes so updates are applied without waiting out the poll.
+fn wait_for_change(seen_packed: u32, seen_rgb: u32, duration: Duration) {
+    let deadline = Instant::now() + duration;
+    let mut guard = lock(&WAKE_LOCK);
+    loop {
+        if STOP.load(Ordering::SeqCst)
+            || PACKED.load(Ordering::SeqCst) != seen_packed
+            || RGB.load(Ordering::SeqCst) != seen_rgb
+        {
+            return;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        let (g, _) = WAKE
+            .wait_timeout(guard, left)
+            .unwrap_or_else(|e| e.into_inner());
+        guard = g;
+    }
+}
+
 unsafe fn find_tray() -> Option<HWND> {
     FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok()
 }
@@ -95,19 +197,19 @@ unsafe fn find_tray() -> Option<HWND> {
 unsafe fn send_appearance(
     tray: HWND,
     msg: u32,
-    mode: u32,
-    color: u32,
+    packed: u32,
+    rgb: u32,
     pid: u32,
 ) -> (bool, usize) {
     if msg == 0 {
         return (false, 0);
     }
-    let lparam = (((pid as u64) << 32) | color as u64) as isize;
+    let lparam = (((pid as u64) << 32) | rgb as u64) as isize;
     let mut result = 0usize;
     let ok = SendMessageTimeoutW(
         tray,
         msg,
-        WPARAM(mode as usize),
+        WPARAM(packed as usize),
         LPARAM(lparam),
         SMTO_ABORTIFHUNG | SMTO_BLOCK,
         1000,
@@ -125,11 +227,17 @@ fn run() {
     let mut restore_pending = false;
     let mut seen_pid = 0u32;
     let mut seen_at = Instant::now();
+    // Last appearance the tap accepted: (packed wparam, rgb, tray pid).
+    let mut applied: Option<(u32, u32, u32)> = None;
 
     loop {
         let stopping = STOP.load(Ordering::SeqCst);
-        let mode = MODE.load(Ordering::SeqCst);
-        let enabled = mode != 0;
+        let (packed, rgb) = {
+            let _guard = lock(&WAKE_LOCK);
+            (PACKED.load(Ordering::SeqCst), RGB.load(Ordering::SeqCst))
+        };
+        let (mode_code, _, _, _) = Appearance::unpack(packed);
+        let enabled = mode_code != 0;
         let tray = unsafe { find_tray() };
         let tray_pid = tray
             .map(|h| {
@@ -156,6 +264,7 @@ fn run() {
                 active_pid = None;
                 inject_started = None;
                 restore_pending = false;
+                applied = None;
             }
         }
 
@@ -172,9 +281,11 @@ fn run() {
         if !enabled {
             if restore_pending {
                 if let Some(tray) = tray {
+                    // Mode 0 is the restore signal; the tap ignores the flags.
                     let _ = unsafe { send_appearance(tray, msg, 0, 0, 0) };
                 }
                 restore_pending = false;
+                applied = None;
             }
             if hook.is_some() {
                 if inject_started.is_some_and(|t| t.elapsed() > INJECT_TIMEOUT) {
@@ -194,16 +305,16 @@ fn run() {
                     }
                 }
             }
-            pause(Duration::from_millis(250));
+            wait_for_change(packed, rgb, Duration::from_millis(250));
             continue;
         }
 
         let Some(tray) = tray else {
-            pause(Duration::from_millis(250));
+            wait_for_change(packed, rgb, Duration::from_millis(250));
             continue;
         };
         if tray_pid == 0 || tray_tid == 0 {
-            pause(Duration::from_millis(250));
+            wait_for_change(packed, rgb, Duration::from_millis(250));
             continue;
         }
 
@@ -227,7 +338,7 @@ fn run() {
                         h
                     }
                     None => {
-                        pause(Duration::from_millis(500));
+                        wait_for_change(packed, rgb, Duration::from_millis(500));
                         continue;
                     }
                 },
@@ -237,7 +348,7 @@ fn run() {
             };
             let Some(proc) = proc else {
                 log("CallWndProc export missing");
-                pause(Duration::from_millis(500));
+                wait_for_change(packed, rgb, Duration::from_millis(500));
                 continue;
             };
             let hookproc: HOOKPROC = unsafe { std::mem::transmute(proc) };
@@ -256,7 +367,7 @@ fn run() {
                 Err(e) => {
                     log(&format!("SetWindowsHookExW failed: {e}"));
                     active_pid = None;
-                    pause(Duration::from_millis(500));
+                    wait_for_change(packed, rgb, Duration::from_millis(500));
                     continue;
                 }
             }
@@ -274,20 +385,35 @@ fn run() {
             }
         }
 
-        let pid = std::process::id();
-        let color = if mode == 2 { 0x99202020u32 } else { 0 };
-        let (ok, result) = unsafe { send_appearance(tray, msg, mode, color, pid) };
-        if ok && result == 1 {
-            restore_pending = true;
-            if hook.is_some() {
-                if let Some(h) = hook.take() {
-                    let _ = unsafe { UnhookWindowsHookEx(h) };
+        // Only resend when the appearance (wparam or tint rgb) or the target
+        // Explorer process changed. Re-read after the settle wait above so an
+        // `apply()` that arrived meanwhile is sent now, not one iteration late.
+        let (packed, rgb) = {
+            let _guard = lock(&WAKE_LOCK);
+            (PACKED.load(Ordering::SeqCst), RGB.load(Ordering::SeqCst))
+        };
+        if Appearance::unpack(packed).0 == 0 {
+            // Module turned off while waiting; let the restore path handle it.
+            continue;
+        }
+        let current = (packed, rgb, tray_pid);
+        if applied != Some(current) {
+            let pid = std::process::id();
+            let (ok, result) = unsafe { send_appearance(tray, msg, packed, rgb, pid) };
+            if ok && result == 1 {
+                applied = Some(current);
+                restore_pending = true;
+                if hook.is_some() {
+                    if let Some(h) = hook.take() {
+                        let _ = unsafe { UnhookWindowsHookEx(h) };
+                    }
+                    inject_started = None;
+                    log("taskbar appearance active, hook removed");
                 }
-                inject_started = None;
-                log("taskbar appearance active, hook removed");
             }
         }
-        pause(Duration::from_millis(if ok && result == 1 { 1000 } else { 250 }));
+        let idle = if applied == Some(current) { 1000 } else { 250 };
+        wait_for_change(packed, rgb, Duration::from_millis(idle));
     }
 }
 
@@ -307,5 +433,125 @@ fn load_tap() -> Option<HMODULE> {
             log(&format!("LoadLibraryW({}) failed: {e}", path.display()));
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Settings, TaskbarMode};
+
+    #[test]
+    fn clear_alpha_caps_at_15_percent() {
+        assert_eq!(effective_alpha(TaskbarMode::Clear, 10), 26);
+        assert_eq!(effective_alpha(TaskbarMode::Clear, 15), 38);
+        assert_eq!(effective_alpha(TaskbarMode::Clear, 95), 38);
+        assert_eq!(effective_alpha(TaskbarMode::Clear, 0), 0);
+    }
+
+    #[test]
+    fn opaque_alpha_is_94_percent() {
+        assert_eq!(effective_alpha(TaskbarMode::Opaque, 10), 240);
+        assert_eq!(effective_alpha(TaskbarMode::Opaque, 50), 240);
+        assert_eq!(effective_alpha(TaskbarMode::Opaque, 95), 240);
+    }
+
+    #[test]
+    fn blur_acrylic_alpha_follows_opacity() {
+        assert_eq!(effective_alpha(TaskbarMode::Blur, 28), 71);
+        assert_eq!(effective_alpha(TaskbarMode::Acrylic, 50), 128);
+        assert_eq!(effective_alpha(TaskbarMode::Blur, 0), 0);
+        assert_eq!(effective_alpha(TaskbarMode::Off, 50), 0);
+    }
+
+    #[test]
+    fn packing_roundtrip() {
+        assert_eq!(pack_mode(TaskbarMode::Off), 0);
+        assert_eq!(pack_mode(TaskbarMode::Clear), 1);
+        assert_eq!(pack_mode(TaskbarMode::Blur), 2);
+        assert_eq!(pack_mode(TaskbarMode::Acrylic), 3);
+        assert_eq!(pack_mode(TaskbarMode::Opaque), 4);
+
+        let a = Appearance {
+            mode: TaskbarMode::Clear,
+            opacity: 10,
+            tint: [6, 11, 21],
+            floating: true,
+            border: true,
+        };
+        let w = a.pack();
+        assert_eq!(w, 1 | (10 << 4) | (1 << 11) | (1 << 12));
+        assert_eq!(Appearance::unpack(w), (1, 10, true, true));
+
+        for mode in [
+            TaskbarMode::Clear,
+            TaskbarMode::Blur,
+            TaskbarMode::Acrylic,
+            TaskbarMode::Opaque,
+        ] {
+            let a = Appearance {
+                mode,
+                opacity: 95,
+                tint: [210, 225, 245],
+                floating: false,
+                border: true,
+            };
+            let (m, opacity, floating, border) = Appearance::unpack(a.pack());
+            assert_eq!(m, pack_mode(mode));
+            assert_eq!(opacity, 95);
+            assert!(!floating);
+            assert!(border);
+        }
+
+        // `from_settings` maps the effective mode and the appearance fields.
+        let mut s = Settings::default();
+        s.taskbar = TaskbarMode::Blur;
+        s.taskbar_opacity = 28;
+        s.taskbar_tint = [13, 24, 46];
+        s.taskbar_floating = true;
+        s.taskbar_border = true;
+        assert_eq!(
+            Appearance::from_settings(&s),
+            Appearance {
+                mode: TaskbarMode::Blur,
+                opacity: 28,
+                tint: [13, 24, 46],
+                floating: true,
+                border: true,
+            }
+        );
+        s.module_taskbar = false;
+        assert_eq!(Appearance::from_settings(&s).mode, TaskbarMode::Off);
+    }
+
+    #[test]
+    fn off_packs_zero_mode() {
+        let off = Appearance {
+            mode: TaskbarMode::Off,
+            opacity: 10,
+            tint: [6, 11, 21],
+            floating: true,
+            border: true,
+        };
+        let w = off.pack();
+        assert_eq!(w & 0xF, 0);
+        assert_eq!(Appearance::unpack(w), (0, 10, true, true));
+        let plain = Appearance {
+            floating: false,
+            border: false,
+            ..off
+        };
+        assert_eq!(plain.pack(), 10 << 4);
+        assert_eq!(Appearance::unpack(plain.pack()), (0, 10, false, false));
+    }
+
+    #[test]
+    fn rgb_packing_matches_tap_decode() {
+        let rgb = pack_rgb([6, 11, 21]);
+        assert_eq!(rgb, 0x00150B06);
+        let r = rgb & 0xFF;
+        let g = (rgb >> 8) & 0xFF;
+        let b = (rgb >> 16) & 0xFF;
+        assert_eq!((r, g, b), (6, 11, 21));
     }
 }

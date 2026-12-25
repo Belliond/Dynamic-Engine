@@ -65,7 +65,7 @@ fn run() -> anyhow::Result<()> {
     };
     let settings = Settings::load();
     // `taskbar` keeps the last non-off mode; `module_taskbar` decides whether it applies.
-    taskbar::start(settings.effective_taskbar());
+    taskbar::start(taskbar::Appearance::from_settings(&settings));
     let engine = wallpaper::start(&settings);
     let core = AppCore::new(settings, engine);
     let (app_tx, app_rx) = mpsc::channel::<AppEvent>();

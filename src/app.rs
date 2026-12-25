@@ -157,7 +157,7 @@ impl AppCore {
             s.module_taskbar = true;
         }
         Self::save_locked(&s);
-        crate::taskbar::set_mode(s.effective_taskbar());
+        crate::taskbar::apply(crate::taskbar::Appearance::from_settings(&s));
     }
 
     pub fn set_clock_enabled(&self, enabled: bool) {
