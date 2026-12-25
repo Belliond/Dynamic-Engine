@@ -60,10 +60,11 @@ pub fn set_mode(mode: TaskbarMode) {
 }
 
 fn mode_code(mode: TaskbarMode) -> u32 {
+    // Interim mapping until the Task 3 `Appearance`/`pack_mode` rewrite.
     match mode {
         TaskbarMode::Off => 0,
-        TaskbarMode::Clear => 1,
-        TaskbarMode::Acrylic => 2,
+        TaskbarMode::Clear | TaskbarMode::Opaque => 1,
+        TaskbarMode::Blur | TaskbarMode::Acrylic => 2,
     }
 }
 

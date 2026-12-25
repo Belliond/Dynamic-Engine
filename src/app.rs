@@ -150,9 +150,14 @@ impl AppCore {
 
     pub fn set_taskbar_mode(&self, mode: crate::config::TaskbarMode) {
         let mut s = self.settings.lock().unwrap();
-        s.taskbar = mode;
+        if mode == crate::config::TaskbarMode::Off {
+            s.set_module_taskbar(false);
+        } else {
+            s.taskbar = mode;
+            s.module_taskbar = true;
+        }
         Self::save_locked(&s);
-        crate::taskbar::set_mode(mode);
+        crate::taskbar::set_mode(s.effective_taskbar());
     }
 
     pub fn set_clock_enabled(&self, enabled: bool) {

@@ -68,7 +68,7 @@ unsafe fn show_menu(hwnd: HWND, ctx: &TrayCtx) {
     };
     let (paused, island, taskbar, clock) = {
         let s = ctx.core.settings.lock().unwrap();
-        (s.paused, s.island_enabled, s.taskbar, s.clock_enabled)
+        (s.paused, s.island_enabled, s.effective_taskbar(), s.clock_enabled)
     };
     append_item(menu, MF_STRING, ID_SHOW, "Open Dynamic Engine");
     append_item(
