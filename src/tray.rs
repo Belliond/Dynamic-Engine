@@ -159,7 +159,20 @@ unsafe fn delete_icon(hwnd: HWND) {
 }
 
 unsafe fn add_icon(hwnd: HWND) {
-    let icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+    // Prefer the app icon embedded in the exe (assets/app.rc, resource id 1).
+    let mut icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+    if let Ok(hmod) = GetModuleHandleW(None) {
+        if let Ok(loaded) = LoadImageW(
+            Some(windows::Win32::Foundation::HINSTANCE(hmod.0)),
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            16,
+            16,
+            LR_DEFAULTCOLOR,
+        ) {
+            icon = HICON(loaded.0);
+        }
+    }
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
