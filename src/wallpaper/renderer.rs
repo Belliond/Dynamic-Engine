@@ -1,18 +1,20 @@
 //! Presents the wallpaper with D3D11. GDI cannot work here: the desktop host
 //! (`Progman`) is created without a redirection surface, so only a DXGI swapchain
-//! reaches the screen. The hardware video processor does the NV12 -> RGB conversion
-//! and the scaling, so there is no shader and no d3dcompiler in the process.
+//! reaches the screen. Media uses the hardware video processor for NV12 -> RGB
+//! and scaling; procedural scenes use a lazily compiled HLSL fullscreen triangle.
 
 use anyhow::{anyhow, Result};
 use std::mem::ManuallyDrop;
-use windows::core::Interface;
+use windows::core::{Interface, PCSTR};
 use windows::Win32::Foundation::{HMODULE, HWND, RECT};
+use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 
-use crate::config::Fit;
+use crate::config::{Fit, Scene};
+use crate::wallpaper::scenes::{hlsl, star_table, SceneConstants};
 
 pub enum FrameData<'a> {
     Rgba {
@@ -141,6 +143,16 @@ struct OutputView {
     view: ID3D11VideoProcessorOutputView,
 }
 
+/// Compiled procedural scene: fullscreen-triangle VS, scene PS, dynamic
+/// 32-byte `b0` constant buffer and, for Stars, the static `b1` star table.
+struct ScenePipeline {
+    scene: Scene,
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    cb: ID3D11Buffer,
+    stars: Option<ID3D11Buffer>,
+}
+
 pub struct Renderer {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
@@ -157,6 +169,10 @@ pub struct Renderer {
     /// False after the driver rejected a direct decoder-texture blit; the copy
     /// fallback is then used for the rest of this renderer's life.
     direct_disabled: bool,
+    /// Lazily compiled procedural pipeline; `Some` iff the active scene is procedural.
+    scene_pipeline: Option<ScenePipeline>,
+    /// Cached render target view for the procedural path: (back buffer ptr, view).
+    rtv: Option<(usize, ID3D11RenderTargetView)>,
 }
 
 impl Renderer {
@@ -216,6 +232,8 @@ impl Renderer {
                 gpu_src: None,
                 output_views: Vec::new(),
                 direct_disabled: false,
+                scene_pipeline: None,
+                rtv: None,
             })
         }
     }
@@ -234,8 +252,23 @@ impl Renderer {
         self.direct = None;
         self.gpu_src = None;
         self.output_views.clear();
+        self.unbind_rtv();
         // A new source gets a fresh chance at the direct path.
         self.direct_disabled = false;
+    }
+
+    /// Releases the cached procedural render target view. If it was bound to
+    /// the output merger, clears the binding first: a bound back buffer keeps
+    /// `ResizeBuffers` from resizing the swap chain.
+    fn unbind_rtv(&mut self) {
+        if self.rtv.take().is_some() {
+            unsafe {
+                self.ctx.OMSetRenderTargets(
+                    None::<&[Option<ID3D11RenderTargetView>]>,
+                    None::<&ID3D11DepthStencilView>,
+                );
+            }
+        }
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -248,6 +281,7 @@ impl Renderer {
         self.direct = None;
         self.gpu_src = None;
         self.output_views.clear();
+        self.unbind_rtv();
         // A new back buffer gets a fresh chance at the direct path.
         self.direct_disabled = false;
         unsafe {
@@ -259,6 +293,148 @@ impl Renderer {
 
     pub fn screen_size(&self) -> (u32, u32) {
         self.screen
+    }
+
+    /// Switches the renderer between the media path and a procedural scene.
+    /// Pipelines are compiled lazily and cached until another scene is chosen.
+    pub fn set_scene(&mut self, scene: Scene) -> Result<()> {
+        if scene == Scene::Mydesktop {
+            self.scene_pipeline = None;
+            self.clear();
+            return Ok(());
+        }
+        if self.scene_pipeline.as_ref().is_some_and(|p| p.scene == scene) {
+            return Ok(());
+        }
+        // Drop any previous pipeline and media stage: a failed compile must not
+        // leave the old scene's pipeline active under the new scene's name, and
+        // the decoder resources are no longer needed for a procedural scene.
+        self.scene_pipeline = None;
+        self.clear();
+        unsafe {
+            let src = hlsl(scene);
+            let vs_blob = compile_shader(src, "vs_main", "vs_5_0")?;
+            let ps_blob = compile_shader(src, "ps_main", "ps_5_0")?;
+            let mut vs = None;
+            self.device.CreateVertexShader(blob_bytes(&vs_blob), None, Some(&mut vs))?;
+            let vs = vs.ok_or_else(|| anyhow!("no vertex shader"))?;
+            let mut ps = None;
+            self.device.CreatePixelShader(blob_bytes(&ps_blob), None, Some(&mut ps))?;
+            let ps = ps.ok_or_else(|| anyhow!("no pixel shader"))?;
+            let cb = self.create_buffer(32, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE.0 as u32, None)?;
+            let stars = if scene == Scene::Stars {
+                let table = star_table();
+                // b1 layout: 58 float4 A (x0,y0,r,a) followed by 58 float4 B (v,0,0,0).
+                let mut data = [0.0f32; 58 * 4 * 2];
+                for (i, (x0, y0, r, a, v)) in table.iter().enumerate() {
+                    data[i * 4] = *x0;
+                    data[i * 4 + 1] = *y0;
+                    data[i * 4 + 2] = *r;
+                    data[i * 4 + 3] = *a;
+                    let b = (58 + i) * 4;
+                    data[b] = *v;
+                }
+                let init = D3D11_SUBRESOURCE_DATA {
+                    pSysMem: data.as_ptr() as *const std::ffi::c_void,
+                    SysMemPitch: 0,
+                    SysMemSlicePitch: 0,
+                };
+                Some(self.create_buffer(
+                    (data.len() * 4) as u32,
+                    D3D11_USAGE_IMMUTABLE,
+                    D3D11_BIND_CONSTANT_BUFFER,
+                    0,
+                    Some(&init),
+                )?)
+            } else {
+                None
+            };
+            self.scene_pipeline = Some(ScenePipeline { scene, vs, ps, cb, stars });
+            // Drop any star table left bound from a previous Stars pipeline.
+            self.ctx.PSSetConstantBuffers(1, Some(&[None]));
+        }
+        Ok(())
+    }
+
+    fn create_buffer(
+        &self,
+        bytes: u32,
+        usage: D3D11_USAGE,
+        bind: D3D11_BIND_FLAG,
+        cpu_access: u32,
+        initial: Option<&D3D11_SUBRESOURCE_DATA>,
+    ) -> Result<ID3D11Buffer> {
+        let desc = D3D11_BUFFER_DESC {
+            ByteWidth: bytes,
+            Usage: usage,
+            BindFlags: bind.0 as u32,
+            CPUAccessFlags: cpu_access,
+            MiscFlags: 0,
+            StructureByteStride: 0,
+        };
+        unsafe {
+            let mut buf = None;
+            self.device.CreateBuffer(
+                &desc,
+                initial.map(|i| i as *const D3D11_SUBRESOURCE_DATA),
+                Some(&mut buf),
+            )?;
+            buf.ok_or_else(|| anyhow!("no constant buffer"))
+        }
+    }
+
+    /// Draws the active procedural scene into the full back buffer and presents it.
+    pub fn draw_scene(&mut self, c: SceneConstants) -> Result<()> {
+        let Some(p) = self.scene_pipeline.as_ref() else {
+            return Err(anyhow!("no scene pipeline"));
+        };
+        let (vs, ps, cb, stars) = (p.vs.clone(), p.ps.clone(), p.cb.clone(), p.stars.clone());
+        let (w, h) = self.screen;
+        unsafe {
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            self.ctx.Map(&cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut map))?;
+            std::ptr::copy_nonoverlapping(
+                &c as *const SceneConstants as *const u8,
+                map.pData as *mut u8,
+                std::mem::size_of::<SceneConstants>(),
+            );
+            self.ctx.Unmap(&cb, 0);
+
+            let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
+            let back_ptr = back.as_raw() as usize;
+            if self.rtv.as_ref().is_none_or(|(p, _)| *p != back_ptr) {
+                let mut view = None;
+                self.device.CreateRenderTargetView(&back, None, Some(&mut view))?;
+                let view = view.ok_or_else(|| anyhow!("no render target view"))?;
+                self.rtv = Some((back_ptr, view));
+            }
+            let rtv = self.rtv.as_ref().unwrap().1.clone();
+
+            self.ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
+            self.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: w as f32,
+                Height: h as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]));
+            self.ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.ctx.VSSetShader(&vs, None);
+            self.ctx.PSSetShader(&ps, None);
+            self.ctx.PSSetConstantBuffers(0, Some(&[Some(cb)]));
+            if let Some(stars) = stars {
+                self.ctx.PSSetConstantBuffers(1, Some(&[Some(stars)]));
+            }
+            self.ctx.Draw(3, 0);
+            self.swap.Present(1, DXGI_PRESENT(0)).ok()?;
+        }
+        Ok(())
+    }
+
+    /// True while a procedural scene pipeline is active (not My Desktop).
+    pub fn is_procedural(&self) -> bool {
+        self.scene_pipeline.is_some()
     }
 
     /// Uploads a decoded frame, rebuilding the pipeline when the frame size changes.
@@ -674,6 +850,47 @@ impl Renderer {
 
 fn to_rect(r: Rect) -> RECT {
     RECT { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h }
+}
+
+/// Compiles one shader entry from `src` and returns its bytecode blob.
+fn compile_shader(src: &str, entry: &str, target: &str) -> Result<ID3DBlob> {
+    let entry_c = std::ffi::CString::new(entry)?;
+    let target_c = std::ffi::CString::new(target)?;
+    let mut blob: Option<ID3DBlob> = None;
+    let mut errs: Option<ID3DBlob> = None;
+    unsafe {
+        D3DCompile(
+            src.as_ptr() as *const std::ffi::c_void,
+            src.len(),
+            None::<&PCSTR>,
+            None,
+            None::<&ID3DInclude>,
+            PCSTR(entry_c.as_ptr() as *const u8),
+            PCSTR(target_c.as_ptr() as *const u8),
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            0,
+            &mut blob as *mut Option<ID3DBlob>,
+            Some(&mut errs as *mut Option<ID3DBlob>),
+        )
+        .map_err(|e| {
+            let detail = errs.as_ref().map(blob_text).unwrap_or_default();
+            if detail.is_empty() {
+                anyhow!("{target} {entry}: {e}")
+            } else {
+                anyhow!("{target} {entry}: {e}\n{detail}")
+            }
+        })?;
+    }
+    blob.ok_or_else(|| anyhow!("{target} {entry}: compiler returned no bytecode"))
+}
+
+fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) }
+}
+
+fn blob_text(blob: &ID3DBlob) -> String {
+    let bytes = blob_bytes(blob);
+    String::from_utf8_lossy(bytes).trim_end_matches('\0').trim().to_string()
 }
 
 unsafe fn tex2d(

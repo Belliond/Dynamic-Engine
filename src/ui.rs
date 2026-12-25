@@ -189,6 +189,7 @@ pub fn refresh_library(window: &LibraryWindow, core: &AppCore) {
     let (status_text, is_error) = match &status {
         EngineStatus::Stopped => ("No wallpaper playing".to_string(), false),
         EngineStatus::Playing(p) => (format!("Playing {}", display_name(p)), false),
+        EngineStatus::Scene(_) => ("Procedural scene".to_string(), false),
         EngineStatus::Paused(p) => (format!("Paused {}", display_name(p)), false),
         EngineStatus::Error(e) => (format!("Error: {e}"), true),
     };
