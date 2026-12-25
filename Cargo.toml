@@ -43,6 +43,9 @@ windows = { version = "0.62.2", features = [
   "Win32_UI_Shell",
   "Win32_UI_Shell_Common",
   "Win32_Media_MediaFoundation",
+  "Win32_Media_Audio",
+  "Win32_Media_Audio_Endpoints",
+  "Win32_Networking_WinHttp",
 ] }
 gif = "0.14.2"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }

@@ -6,9 +6,12 @@ mod config;
 mod island;
 mod nvidia;
 mod taskbar;
+mod telemetry;
 mod tray;
 mod ui;
 mod wallpaper;
+mod weather;
+mod widgets;
 
 slint::include_modules!();
 
@@ -68,12 +71,14 @@ fn run() -> anyhow::Result<()> {
     taskbar::start(taskbar::Appearance::from_settings(&settings));
     let engine = wallpaper::start(&settings);
     let core = AppCore::new(settings, engine);
+    taskbar::set_activity_core(core.clone());
     let (app_tx, app_rx) = mpsc::channel::<AppEvent>();
 
     let library = ui::create_library(core.clone())?;
     let island = island::Island::new(core.clone(), app_tx.clone())?;
     // After create_library: the fontique collection needs Slint's platform initialized.
     let clock = clock::Clock::new(core.clone())?;
+    let widgets = widgets::Widgets::new(core.clone())?;
     let tray = tray::spawn(core.clone(), app_tx);
     if !minimized {
         ui::show_library(&library);
@@ -125,6 +130,7 @@ fn run() -> anyhow::Result<()> {
     taskbar::shutdown();
     tray.stop();
     drop(island);
+    drop(widgets);
     drop(clock);
     if let Some(join) = core.engine.join.lock().unwrap().take() {
         let _ = join.join();

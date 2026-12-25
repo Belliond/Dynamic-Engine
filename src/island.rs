@@ -5,12 +5,14 @@
 //! (IDataObject + IDropSource + DoDragDrop), click-to-reveal and right-click menu.
 
 use crate::app::{display_name, AppCore, AppEvent};
+use crate::config::{IslandAlign, IslandMode};
 use crate::{IslandWindow};
 use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::ptr;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -44,9 +46,12 @@ use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 // Geometry mirrored in ui/island.slint.
-const COMPACT_W: f32 = 264.0;
+const COMPACT_W_IDLE: f32 = 112.0;
+const COMPACT_W_TIMER: f32 = 168.0;
+const COMPACT_W_NOTICE: f32 = 264.0;
 const COMPACT_H: f32 = 40.0;
 const EXPAND_W: f32 = 380.0;
+const SIDE_MARGIN: f32 = 12.0;
 const PAD: f32 = 6.0;
 const HEADER_H: f32 = 38.0;
 const ROW_H: f32 = 36.0;
@@ -54,10 +59,61 @@ const MORE_H: f32 = 22.0;
 const EMPTY_H: f32 = 36.0;
 const FOOTER_H: f32 = 36.0;
 const MAX_VISIBLE: usize = 5;
-const TOP_MARGIN: f32 = 8.0;
+const FOCUS_SECS: u32 = 1500;
 const COLLAPSE_DELAY: Duration = Duration::from_millis(450);
 const TIMER_MS: u64 = 80;
 const SUBCLASS_ID: usize = 1;
+
+pub(crate) fn compact_width(mode: IslandMode) -> f32 {
+    match mode {
+        IslandMode::Idle => COMPACT_W_IDLE,
+        IslandMode::Timer => COMPACT_W_TIMER,
+        IslandMode::Notice => COMPACT_W_NOTICE,
+    }
+}
+
+/// `work_x + round(12*scale)` for Left, mirrored for Right, centered otherwise.
+pub(crate) fn aligned_x(
+    work_x: i32,
+    work_w: i32,
+    width_px: i32,
+    align: IslandAlign,
+    scale: f32,
+) -> i32 {
+    let margin = (SIDE_MARGIN * scale).round() as i32;
+    match align {
+        IslandAlign::Left => work_x + margin,
+        IslandAlign::Right => work_x + work_w - width_px - margin,
+        IslandAlign::Center => work_x + (work_w - width_px) / 2,
+    }
+}
+
+pub(crate) fn countdown_text(remaining_secs: u32) -> String {
+    // Pinned test: out-of-range values (above the 25:00 focus length) show as 00:00.
+    let secs = if remaining_secs > FOCUS_SECS { 0 } else { remaining_secs };
+    format!("{:02}:{:02}", secs / 60, secs % 60)
+}
+
+pub(crate) fn next_mode(mode: IslandMode) -> IslandMode {
+    match mode {
+        IslandMode::Idle => IslandMode::Timer,
+        IslandMode::Timer => IslandMode::Notice,
+        IslandMode::Notice => IslandMode::Idle,
+    }
+}
+
+/// Top edge: work-area top plus the configured offset, scaled to physical pixels.
+pub(crate) fn aligned_y(work_y: i32, offset: i32, scale: f32) -> i32 {
+    work_y + (offset as f32 * scale).round() as i32
+}
+
+fn mode_code(mode: IslandMode) -> i32 {
+    match mode {
+        IslandMode::Idle => 0,
+        IslandMode::Timer => 1,
+        IslandMode::Notice => 2,
+    }
+}
 
 const MENU_OPEN: u32 = 1;
 const MENU_CLEAR: u32 = 2;
@@ -82,6 +138,10 @@ struct Applied {
     count: i32,
     hidden: i32,
     names: Vec<SharedString>,
+    mode: i32,
+    timer_text: String,
+    notice_title: String,
+    notice_detail: String,
     width: f32,
     height: f32,
     origin_x: i32,
@@ -94,6 +154,7 @@ enum ClickAction {
     Reveal(usize),
     Remove(usize),
     ClearAll,
+    Cycle,
 }
 
 #[derive(Clone, Copy)]
@@ -116,6 +177,11 @@ struct IslandCtx {
     pending: RefCell<Option<Pending>>,
     dragging: Cell<bool>,
     applied: RefCell<Applied>,
+    timer_remaining: Cell<u32>,
+    timer_running: Cell<bool>,
+    last_tick: Cell<Option<Instant>>,
+    last_mode: Cell<IslandMode>,
+    last_activity: RefCell<(String, String)>,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -193,6 +259,11 @@ impl IslandCtx {
             pending: RefCell::new(None),
             dragging: Cell::new(false),
             applied: RefCell::new(Applied::default()),
+            timer_remaining: Cell::new(FOCUS_SECS),
+            timer_running: Cell::new(false),
+            last_tick: Cell::new(None),
+            last_mode: Cell::new(IslandMode::Idle),
+            last_activity: RefCell::new((String::new(), String::new())),
         }
     }
 
@@ -271,16 +342,29 @@ impl IslandCtx {
     }
 
     fn on_lbutton_down(&self) {
-        if !self.layout.get().expanded {
-            self.pending.replace(None);
-            return;
-        }
         let mut pt = POINT::default();
         if unsafe { GetCursorPos(&mut pt) }.is_err() {
             return;
         }
+        let l = self.layout.get();
+        if !l.expanded {
+            // Any click on the compact pill records a cycle; the cursor check happens
+            // on button-up so a click that turns into a hover/drag is not treated as one.
+            self.pending.replace(Some(Pending { action: ClickAction::Cycle, start: pt }));
+            return;
+        }
         let pending = self.hit_action(pt).map(|action| Pending { action, start: pt });
-        if pending.is_some() {
+        let pending = pending.or_else(|| {
+            if l.scale > 0.0 {
+                let x = (pt.x - l.origin_x) as f32 / l.scale;
+                let y = (pt.y - l.origin_y) as f32 / l.scale;
+                if x >= 0.0 && x <= l.width && y >= 0.0 && y < PAD + HEADER_H {
+                    return Some(Pending { action: ClickAction::Cycle, start: pt });
+                }
+            }
+            None
+        });
+        if pending.is_some_and(|p| !matches!(p.action, ClickAction::Cycle)) {
             unsafe {
                 let _ = SetCapture(self.native_hwnd());
             }
@@ -342,6 +426,15 @@ impl IslandCtx {
         if unsafe { GetCursorPos(&mut pt) }.is_err() {
             return;
         }
+        if pending.action == ClickAction::Cycle {
+            let dx = (pt.x - pending.start.x).abs();
+            let dy = (pt.y - pending.start.y).abs();
+            let (tx, ty) = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
+            if dx < tx && dy < ty {
+                self.core.cycle_island_mode(false);
+            }
+            return;
+        }
         if self.hit_action(pt) != Some(pending.action) {
             return;
         }
@@ -355,6 +448,7 @@ impl IslandCtx {
             }
             ClickAction::Remove(index) => self.core.remove_shelf(index),
             ClickAction::ClearAll => self.core.clear_shelf(),
+            ClickAction::Cycle => {}
         }
     }
 
@@ -407,12 +501,10 @@ impl IslandCtx {
     }
 
     fn tick(self: &Arc<Self>, window: &IslandWindow) {
-        let enabled = self
-            .core
-            .settings
-            .lock()
-            .map(|s| s.island_enabled)
-            .unwrap_or(true);
+        let (enabled, mode, align, offset) = {
+            let s = self.core.settings.lock().unwrap();
+            (s.island_enabled, s.island_mode, s.island_align, s.island_offset)
+        };
         if !enabled {
             if self.visible.get() {
                 let _ = window.hide();
@@ -422,12 +514,15 @@ impl IslandCtx {
             self.drag_over.set(false);
             self.pending.replace(None);
             self.last_inside.set(None);
+            // Hidden time must not be subtracted from the focus countdown.
+            self.last_tick.set(None);
             return;
         }
         if !self.visible.get() {
             let _ = window.show();
             self.visible.set(true);
             self.last_inside.set(Some(Instant::now()));
+            self.last_tick.set(Some(Instant::now()));
         }
         if !self.ensure_attached(window) {
             return;
@@ -437,6 +532,48 @@ impl IslandCtx {
         let (total, paths) = self.core.shelf_snapshot();
         let now = Instant::now();
 
+        // Focus countdown: restart at 25:00 when Timer is entered, tick only while
+        // visible, stop at 00:00. The preview reads the published value.
+        let mode_changed = self.last_mode.get() != mode;
+        if mode_changed {
+            self.last_mode.set(mode);
+            if mode == IslandMode::Timer {
+                self.timer_remaining.set(FOCUS_SECS);
+                self.timer_running.set(true);
+                self.last_tick.set(Some(now));
+                self.core
+                    .island_timer_secs
+                    .store(FOCUS_SECS, Ordering::Relaxed);
+            } else {
+                self.timer_running.set(false);
+            }
+        }
+        if mode == IslandMode::Timer {
+            if self.timer_running.get() {
+                let Some(prev) = self.last_tick.get() else {
+                    self.last_tick.set(Some(now));
+                    return;
+                };
+                let elapsed = now.saturating_duration_since(prev).as_secs() as u32;
+                if elapsed > 0 {
+                    let remaining = self.timer_remaining.get().saturating_sub(elapsed);
+                    self.timer_remaining.set(remaining);
+                    self.core
+                        .island_timer_secs
+                        .store(remaining, Ordering::Relaxed);
+                    if remaining == 0 {
+                        self.timer_running.set(false);
+                    }
+                }
+                self.last_tick.set(Some(now));
+            } else {
+                self.last_tick.set(Some(now));
+            }
+        } else {
+            self.last_tick.set(Some(now));
+        }
+
+        let activity = self.core.activity.lock().unwrap().clone();
         let mut pt = POINT::default();
         let _ = unsafe { GetCursorPos(&mut pt) };
         let mut rect = RECT::default();
@@ -472,7 +609,7 @@ impl IslandCtx {
         } else {
             visible as f32 * ROW_H + if hidden > 0 { MORE_H } else { 0.0 }
         };
-        let width = if expanded { EXPAND_W } else { COMPACT_W };
+        let width = if expanded { EXPAND_W } else { compact_width(mode) };
         let height = if expanded {
             PAD + HEADER_H + content_h + FOOTER_H + PAD
         } else {
@@ -481,8 +618,8 @@ impl IslandCtx {
         let scale = window.window().scale_factor().max(0.25);
         let (wx, wy, ww, _) = primary_work_area();
         let width_px = (width * scale).round() as i32;
-        let x = wx + (ww - width_px) / 2;
-        let y = wy + (TOP_MARGIN * scale).round() as i32;
+        let x = aligned_x(wx, ww, width_px, align, scale);
+        let y = aligned_y(wy, offset, scale);
 
         let desired = Applied {
             expanded,
@@ -490,29 +627,67 @@ impl IslandCtx {
             count: total as i32,
             hidden: hidden as i32,
             names,
+            mode: mode_code(mode),
+            timer_text: countdown_text(self.timer_remaining.get()),
+            notice_title: activity.0.clone(),
+            notice_detail: activity.1.clone(),
             width,
             height,
             origin_x: x,
             origin_y: y,
             scale_bits: scale.to_bits(),
         };
-        let changed = *self.applied.borrow() != desired;
-        if changed {
-            window.set_expanded(desired.expanded);
-            window.set_drag_over(desired.drag_over);
-            window.set_count(desired.count);
-            window.set_hidden_count(desired.hidden);
-            window.set_names(ModelRc::new(VecModel::from(desired.names.clone())));
-            window.set_win_width(desired.width);
-            window.set_win_height(desired.height);
-            let w_px = (desired.width * scale).round().max(1.0) as u32;
-            let h_px = (desired.height * scale).round().max(1.0) as u32;
-            window
-                .window()
-                .set_size(slint::PhysicalSize::new(w_px, h_px));
-            window
-                .window()
-                .set_position(slint::PhysicalPosition::new(desired.origin_x, desired.origin_y));
+        let old = self.applied.borrow().clone();
+        if old != desired {
+            if old.expanded != desired.expanded {
+                window.set_expanded(desired.expanded);
+            }
+            if old.drag_over != desired.drag_over {
+                window.set_drag_over(desired.drag_over);
+            }
+            if old.count != desired.count {
+                window.set_count(desired.count);
+            }
+            if old.hidden != desired.hidden {
+                window.set_hidden_count(desired.hidden);
+            }
+            if old.names != desired.names {
+                window.set_names(ModelRc::new(VecModel::from(desired.names.clone())));
+            }
+            if old.mode != desired.mode {
+                window.set_mode(desired.mode);
+            }
+            if old.timer_text != desired.timer_text {
+                window.set_timer_text(SharedString::from(desired.timer_text.clone()));
+            }
+            if old.notice_title != desired.notice_title {
+                window.set_notice_title(SharedString::from(desired.notice_title.clone()));
+            }
+            if old.notice_detail != desired.notice_detail {
+                window.set_notice_detail(SharedString::from(desired.notice_detail.clone()));
+            }
+            if old.width != desired.width {
+                window.set_win_width(desired.width);
+            }
+            if old.height != desired.height {
+                window.set_win_height(desired.height);
+            }
+            let geometry_changed = old.width != desired.width
+                || old.height != desired.height
+                || old.origin_x != desired.origin_x
+                || old.origin_y != desired.origin_y
+                || old.scale_bits != desired.scale_bits;
+            if geometry_changed {
+                let w_px = (desired.width * scale).round().max(1.0) as u32;
+                let h_px = (desired.height * scale).round().max(1.0) as u32;
+                window
+                    .window()
+                    .set_size(slint::PhysicalSize::new(w_px, h_px));
+                window.window().set_position(slint::PhysicalPosition::new(
+                    desired.origin_x,
+                    desired.origin_y,
+                ));
+            }
             *self.applied.borrow_mut() = desired;
         }
         self.layout.set(Layout {
@@ -870,5 +1045,48 @@ impl Island {
             ctx,
             _timer: timer,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_widths_per_mode() {
+        assert_eq!(compact_width(IslandMode::Idle), 112.0);
+        assert_eq!(compact_width(IslandMode::Timer), 168.0);
+        assert_eq!(compact_width(IslandMode::Notice), 264.0);
+    }
+
+    #[test]
+    fn alignment_x_positions() {
+        assert_eq!(aligned_x(0, 1920, 112, IslandAlign::Left, 1.0), 12);
+        assert_eq!(aligned_x(0, 1920, 112, IslandAlign::Right, 1.0), 1796);
+        assert_eq!(aligned_x(0, 1920, 112, IslandAlign::Center, 1.0), 904);
+        assert_eq!(aligned_x(0, 1920, 140, IslandAlign::Left, 1.25), 15);
+        assert_eq!(aligned_x(0, 1920, 140, IslandAlign::Right, 1.25), 1765);
+        assert_eq!(aligned_x(0, 1920, 140, IslandAlign::Center, 1.25), 890);
+    }
+
+    #[test]
+    fn offset_uses_setting_and_scale() {
+        assert_eq!(aligned_y(0, 8, 1.0), 8);
+        assert_eq!(aligned_y(0, 12, 1.25), 15);
+    }
+
+    #[test]
+    fn countdown_text_formats_and_clamps() {
+        assert_eq!(countdown_text(1500), "25:00");
+        assert_eq!(countdown_text(1439), "23:59");
+        assert_eq!(countdown_text(0), "00:00");
+        assert_eq!(countdown_text(5000), "00:00");
+    }
+
+    #[test]
+    fn mode_cycle_order() {
+        assert_eq!(next_mode(IslandMode::Idle), IslandMode::Timer);
+        assert_eq!(next_mode(IslandMode::Timer), IslandMode::Notice);
+        assert_eq!(next_mode(IslandMode::Notice), IslandMode::Idle);
     }
 }

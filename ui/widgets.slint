@@ -1,0 +1,129 @@
+// Desktop widgets: clock, counters, weather, visualizer. Each window renders one
+// card; the black window background is keyed out by a layered-window color key
+// (see src/widgets.rs). Geometry mirrored in src/widgets.rs.
+export component WidgetWindow inherits Window {
+    in-out property <length> win-width: 220px;
+    in-out property <length> win-height: 86px;
+    // 0 clock, 1 counters, 2 weather, 3 visualizer
+    in-out property <int> kind: 0;
+    in-out property <string> line1: "";
+    in-out property <string> line2: "";
+    in-out property <float> cpu-pct: 0;
+    in-out property <string> ram-text: "0 MB";
+    in-out property <string> temp-text: "—";
+    in-out property <string> weather-line: "Weather";
+    in-out property <[float]> bars: [0.0, 0.0, 0.0, 0.0, 0.0];
+    in-out property <float> card-opacity: 1.0;
+
+    width: win-width;
+    height: win-height;
+    background: #000000;
+    no-frame: true;
+    default-font-family: "Inter";
+
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        border-radius: 12px;
+        background: #060B156b;
+        border-width: 1px;
+        border-color: #ffffff1a;
+        opacity: root.card-opacity;
+        clip: true;
+
+        if root.kind == 0 : VerticalLayout {
+            padding: 12px;
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.line1;
+                color: #fffffff2;
+                font-size: 28px;
+                font-weight: 300;
+                horizontal-alignment: left;
+            }
+            Text {
+                text: root.line2;
+                color: #ffffff8c;
+                font-size: 10.5px;
+                horizontal-alignment: left;
+            }
+        }
+
+        if root.kind == 1 : VerticalLayout {
+            padding: 10px;
+            spacing: 6px;
+            Text {
+                text: "CPU";
+                color: #ffffff80;
+                font-family: "JetBrains Mono";
+                font-size: 10.5px;
+            }
+            Rectangle {
+                height: 2px;
+                width: parent.width;
+                background: #ffffff26;
+                Rectangle {
+                    width: parent.width * clamp(root.cpu-pct / 100.0, 0.0, 1.0);
+                    height: parent.height;
+                    background: #ffffffcc;
+                }
+            }
+            Text {
+                text: root.line1;
+                color: #ffffffe6;
+                font-family: "JetBrains Mono";
+                font-size: 10.5px;
+            }
+            Text {
+                text: "RAM";
+                color: #ffffff80;
+                font-family: "JetBrains Mono";
+                font-size: 10.5px;
+            }
+            Text {
+                text: root.ram-text;
+                color: #ffffffe6;
+                font-family: "JetBrains Mono";
+                font-size: 10.5px;
+            }
+        }
+
+        if root.kind == 2 : VerticalLayout {
+            padding: 10px;
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.temp-text;
+                color: #fffffff2;
+                font-size: 14px;
+                font-weight: 500;
+                horizontal-alignment: left;
+            }
+            Text {
+                text: root.weather-line;
+                color: #ffffff80;
+                font-size: 10px;
+                horizontal-alignment: left;
+                overflow: elide;
+            }
+        }
+
+        if root.kind == 3 : Rectangle {
+            width: parent.width;
+            height: parent.height;
+            // Five 2 px bars, 4 px apart (26 px total), centered horizontally and
+            // bottom-aligned with an 8 px baseline.
+            for i in 5 : Rectangle {
+                x: (parent.width - 26px) / 2 + i * 6px;
+                y: parent.height - 8px - max(3px, 28px * clamp(root.bars[i], 0.0, 1.0));
+                width: 2px;
+                height: max(3px, 28px * clamp(root.bars[i], 0.0, 1.0));
+                border-radius: 1px;
+                background: i == 0 ? #ffffffbf : (i == 1 ? #ffffff8c : (i == 2 ? #fffffff2 : (i == 3 ? #ffffff99 : #ffffff73)));
+            }
+        }
+    }
+}

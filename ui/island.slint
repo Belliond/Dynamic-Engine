@@ -1,48 +1,101 @@
 // Dynamic Island / file shelf. Layout geometry is mirrored in src/island.rs
-// (PAD, HEADER_H, ROW_H, MORE_H, FOOTER_H, COMPACT_W/H, EXPAND_W) for native hit-testing.
+// (PAD, HEADER_H, ROW_H, MORE_H, FOOTER_H, COMPACT_W_*/H, EXPAND_W) for native hit-testing.
 export component IslandWindow inherits Window {
-    in-out property <length> win-width: 264px;
+    in-out property <length> win-width: 112px;
     in-out property <length> win-height: 40px;
     in-out property <bool> expanded: false;
     in-out property <bool> drag-over: false;
     in-out property <int> count: 0;
     in-out property <int> hidden-count: 0;
     in-out property <[string]> names;
+    // 0 Idle, 1 Timer, 2 Notice
+    in-out property <int> mode: 0;
+    in-out property <string> timer-text: "25:00";
+    in-out property <string> notice-title: "Dynamic Engine";
+    in-out property <string> notice-detail: "Ready";
 
     width: win-width;
     height: win-height;
     background: transparent;
     no-frame: true;
     always-on-top: true;
-    default-font-family: "Segoe UI";
+    default-font-family: "Inter";
 
     Rectangle {
         width: parent.width;
         height: parent.height;
         border-radius: root.expanded ? 16px : 20px;
-        background: root.drag-over ? #1e3a8af2 : #0b0e14f2;
+        background: root.drag-over ? #1e3a8af2 : #060B15c7;
         border-width: 1px;
-        border-color: root.drag-over ? #60a5fa : #2b3242;
+        border-color: root.drag-over ? #60a5fa : #ffffff24;
         clip: true;
 
         if !root.expanded : Rectangle {
             width: parent.width;
             height: parent.height;
-            Rectangle {
-                x: (parent.width - 17px - pill-text.width) / 2;
-                y: (parent.height - self.height) / 2;
-                width: 8px;
-                height: 8px;
-                border-radius: 4px;
-                background: root.count == 0 ? #4b5563 : #22c55e;
+
+            if root.mode == 0 : HorizontalLayout {
+                alignment: center;
+                spacing: 6px;
+                Rectangle {
+                    width: 6px;
+                    height: 6px;
+                    border-radius: 3px;
+                    background: #ffffffbf;
+                }
+                Text {
+                    text: "idle";
+                    color: #ffffffbf;
+                    font-family: "JetBrains Mono";
+                    font-size: 10.5px;
+                    vertical-alignment: center;
+                }
             }
-            pill-text := Text {
-                x: (parent.width - 17px - self.width) / 2 + 17px;
-                y: (parent.height - self.height) / 2;
-                text: root.count == 0 ? "Dynamic Shelf" : (root.count == 1 ? "1 file held" : "\{root.count} files held");
-                color: #e5e7eb;
-                font-size: 13px;
-                font-weight: 600;
+
+            if root.mode == 1 : HorizontalLayout {
+                alignment: center;
+                spacing: 8px;
+                Rectangle {
+                    width: 6px;
+                    height: 6px;
+                    border-radius: 3px;
+                    background: #ffffffcc;
+                }
+                Text {
+                    text: "Focus";
+                    color: #ffffff99;
+                    font-size: 10.5px;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.timer-text;
+                    color: #fffffff2;
+                    font-family: "JetBrains Mono";
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+            }
+
+            if root.mode == 2 : VerticalLayout {
+                x: 12px;
+                width: parent.width - 24px;
+                alignment: center;
+                spacing: 1px;
+                Text {
+                    text: root.notice-title;
+                    color: #fffffff2;
+                    font-family: "JetBrains Mono";
+                    font-size: 10.5px;
+                    horizontal-alignment: left;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.notice-detail;
+                    color: #ffffff80;
+                    font-size: 9px;
+                    horizontal-alignment: left;
+                    overflow: elide;
+                }
             }
         }
 

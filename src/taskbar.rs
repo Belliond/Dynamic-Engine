@@ -3,10 +3,11 @@
 
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::app::AppCore;
 use crate::config::TaskbarMode;
 use windows::core::{w, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HMODULE, HWND, LPARAM, WPARAM};
@@ -100,6 +101,30 @@ static WAKE_LOCK: Mutex<()> = Mutex::new(());
 static WAKE: Condvar = Condvar::new();
 static STOP: AtomicBool = AtomicBool::new(false);
 static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+/// Optional activity sink, set by `set_activity_core` once `AppCore` exists.
+static ACTIVITY_CORE: OnceLock<Weak<AppCore>> = OnceLock::new();
+
+/// Registers the `AppCore` used to record "Taskbar applied" / "Explorer restarted"
+/// activity for the island Notice mode. Safe to call once at startup.
+pub fn set_activity_core(core: std::sync::Arc<AppCore>) {
+    let _ = ACTIVITY_CORE.set(std::sync::Arc::downgrade(&core));
+}
+
+fn record_activity(title: &str, detail: &str) {
+    if let Some(core) = ACTIVITY_CORE.get().and_then(Weak::upgrade) {
+        core.record_activity(title, detail);
+    }
+}
+
+fn mode_label(mode_code: u32) -> &'static str {
+    match mode_code {
+        1 => "Clear",
+        2 => "Blur",
+        3 => "Acrylic",
+        4 => "Opaque",
+        _ => "Off",
+    }
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -265,6 +290,7 @@ fn run() {
                 inject_started = None;
                 restore_pending = false;
                 applied = None;
+                record_activity("Explorer restarted", "Taskbar reapplied");
             }
         }
 
@@ -403,6 +429,7 @@ fn run() {
             if ok && result == 1 {
                 applied = Some(current);
                 restore_pending = true;
+                record_activity("Taskbar", &format!("{} applied", mode_label(Appearance::unpack(packed).0)));
                 if hook.is_some() {
                     if let Some(h) = hook.take() {
                         let _ = unsafe { UnhookWindowsHookEx(h) };
