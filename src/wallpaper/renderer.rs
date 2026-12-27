@@ -16,16 +16,60 @@ use windows::Win32::Graphics::Dxgi::*;
 use crate::config::{Fit, Scene};
 use crate::wallpaper::scenes::{hlsl, star_table, SceneConstants};
 
-/// Preview tap resolution: 16:9, small enough that readback and Slint's
-/// software scaling stay cheap, large enough to look sharp in the stage.
-pub const PREVIEW_W: u32 = 640;
-pub const PREVIEW_H: u32 = 360;
+/// Default preview tap resolution: the stage's 960x540 logical size at 100%.
+pub const DEFAULT_PREVIEW_W: u32 = 960;
+pub const DEFAULT_PREVIEW_H: u32 = 540;
 
-/// One finished preview frame, already converted to RGBA8.
+/// One finished preview frame, already converted to RGB8 (opaque).
 pub struct PreviewFrame {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
+    pub rgb: slint::SharedPixelBuffer<slint::Rgb8Pixel>,
+}
+
+/// Converts BGRA rows with arbitrary source pitch into tightly packed RGB8.
+fn bgra_to_rgb(src: &[u8], pitch: usize, width: usize, height: usize, dst: &mut [u8]) {
+    for y in 0..height {
+        let row = &src[y * pitch..y * pitch + width * 4];
+        let out = &mut dst[y * width * 3..(y + 1) * width * 3];
+        convert_row_bgra_to_rgb(row, out);
+    }
+}
+
+#[inline]
+fn convert_row_bgra_to_rgb(src: &[u8], dst: &mut [u8]) {
+    let n = dst.len() / 3;
+    let mut i = 0;
+    #[cfg(target_arch = "x86_64")]
+    if n >= 4 && std::arch::is_x86_feature_detected!("ssse3") {
+        i = unsafe { convert_row_bgra_to_rgb_ssse3(src, dst, n) };
+    }
+    while i < n {
+        let p = &src[i * 4..i * 4 + 4];
+        dst[i * 3] = p[2];
+        dst[i * 3 + 1] = p[1];
+        dst[i * 3 + 2] = p[0];
+        i += 1;
+    }
+}
+
+/// Four pixels per iteration: shuffle BGRA to RGB with an SSSE3 mask and store
+/// 8 + 4 bytes. Returns the number of pixels written (multiple of 4).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn convert_row_bgra_to_rgb_ssse3(src: &[u8], dst: &mut [u8], n: usize) -> usize {
+    use std::arch::x86_64::*;
+    let mask = _mm_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1);
+    let blocks = n / 4;
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    for b in 0..blocks {
+        let v = _mm_loadu_si128(sp.add(b * 16) as *const __m128i);
+        let shuffled = _mm_shuffle_epi8(v, mask);
+        let o = dp.add(b * 12);
+        _mm_storel_epi64(o as *mut __m128i, shuffled);
+        let high = _mm_cvtsi128_si32(_mm_srli_si128::<8>(shuffled)) as u32;
+        (o.add(8) as *mut u32).write_unaligned(high);
+    }
+    blocks * 4
 }
 
 pub enum FrameData<'a> {
@@ -143,6 +187,7 @@ struct PreviewTap {
     target: ID3D11Texture2D,
     staging: ID3D11Texture2D,
     rtv: ID3D11RenderTargetView,
+    size: (u32, u32),
     /// Cached media processor for the current input format/size. Rebuilt only
     /// when the frame format changes, never per frame.
     media: Option<PreviewMedia>,
@@ -221,6 +266,9 @@ pub struct Renderer {
     /// Offscreen preview target for the library stage; only allocated while
     /// the UI has asked for preview frames.
     preview_tap: Option<PreviewTap>,
+    /// Requested preview resolution, set by the UI to match the stage's
+    /// physical pixel size (capped at 1920x1080).
+    preview_size: (u32, u32),
 }
 
 impl Renderer {
@@ -283,6 +331,7 @@ impl Renderer {
                 scene_pipeline: None,
                 rtv: None,
                 preview_tap: None,
+                preview_size: (DEFAULT_PREVIEW_W, DEFAULT_PREVIEW_H),
             })
         }
     }
@@ -496,6 +545,15 @@ impl Renderer {
         self.preview_tap = None;
     }
 
+    /// Changes the preview resolution; the tap is rebuilt lazily at the new size.
+    pub fn set_preview_size(&mut self, width: u32, height: u32) {
+        let size = (width.max(1), height.max(1));
+        if size != self.preview_size {
+            self.preview_size = size;
+            self.preview_tap = None;
+        }
+    }
+
     /// Forgets an in-flight readback so a fresh capture can start immediately
     /// after the preview is re-enabled or the scene changes.
     pub fn reset_preview_readback(&mut self) {
@@ -513,7 +571,7 @@ impl Renderer {
         if self.preview_tap.is_some() {
             return Ok(());
         }
-        let (w, h) = (PREVIEW_W, PREVIEW_H);
+        let (w, h) = self.preview_size;
         unsafe {
             let target = tex2d(
                 &self.device,
@@ -533,6 +591,7 @@ impl Renderer {
                 target,
                 staging,
                 rtv,
+                size: (w, h),
                 media: None,
                 pending: false,
             });
@@ -553,6 +612,7 @@ impl Renderer {
             return Ok(());
         }
         let (fw, fh, rgb, _gpu, _ptr) = key;
+        let (ow, oh) = self.preview_tap.as_ref().unwrap().size;
         unsafe {
             let enumerator = self
                 .video
@@ -562,8 +622,8 @@ impl Renderer {
                     InputWidth: fw,
                     InputHeight: fh,
                     OutputFrameRate: DXGI_RATIONAL { Numerator: 30, Denominator: 1 },
-                    OutputWidth: PREVIEW_W,
-                    OutputHeight: PREVIEW_H,
+                    OutputWidth: ow,
+                    OutputHeight: oh,
                     Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
                 })
                 .map_err(|e| anyhow!("preview enumerator: {e}"))?;
@@ -712,9 +772,10 @@ impl Renderer {
                 let enumerator = media.enumerator.clone();
                 let output_view = media.output_view.clone();
                 let input_view = self.direct_input_view(&texture, slice, &enumerator)?;
+                let (ow, oh) = self.preview_tap.as_ref().unwrap().size;
                 let blit = layout(
                     self.fit,
-                    (PREVIEW_W as i32, PREVIEW_H as i32),
+                    (ow as i32, oh as i32),
                     (size.0 as i32, size.1 as i32),
                 );
                 let src = RECT {
@@ -760,9 +821,10 @@ impl Renderer {
                 let processor = media.processor.clone();
                 let output_view = media.output_view.clone();
                 let input_view = media.stage_input.clone().unwrap_or(input_view);
+                let (ow, oh) = self.preview_tap.as_ref().unwrap().size;
                 let blit = layout(
                     self.fit,
-                    (PREVIEW_W as i32, PREVIEW_H as i32),
+                    (ow as i32, oh as i32),
                     (frame.0 as i32, frame.1 as i32),
                 );
                 let src = to_rect(blit.src);
@@ -824,6 +886,7 @@ impl Renderer {
         };
         let (vs, ps, cb, stars) = (p.vs.clone(), p.ps.clone(), p.cb.clone(), p.stars.clone());
         let rtv = self.preview_tap.as_ref().unwrap().rtv.clone();
+        let (ow, oh) = self.preview_tap.as_ref().unwrap().size;
         unsafe {
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
             self.ctx.Map(&cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut map))?;
@@ -837,8 +900,8 @@ impl Renderer {
             self.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
-                Width: PREVIEW_W as f32,
-                Height: PREVIEW_H as f32,
+                Width: ow as f32,
+                Height: oh as f32,
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             }]));
@@ -859,7 +922,7 @@ impl Renderer {
     }
 
     /// Queues the preview target -> staging copy unless a readback is already
-    /// pending. The map in `take_preview_into` clears `pending`.
+    /// pending. The map in `take_preview` clears `pending`.
     unsafe fn copy_preview_to_staging(&mut self) {
         let Some(tap) = self.preview_tap.as_mut() else {
             return;
@@ -871,16 +934,15 @@ impl Renderer {
         tap.pending = true;
     }
 
-    /// Non-blocking readback of the newest staged preview frame into `out`
-    /// (RGBA8). Returns false while the GPU has not finished the copy, so the
-    /// caller keeps the previous image without stalling the engine thread.
-    pub fn take_preview_into(&mut self, out: &mut Vec<u8>) -> bool {
-        let Some(tap) = self.preview_tap.as_mut() else {
-            return false;
-        };
+    /// Non-blocking readback of the newest staged preview frame as RGB8.
+    /// Returns `None` while the GPU has not finished the copy, so the caller
+    /// keeps the previous image without stalling the engine thread.
+    pub fn take_preview(&mut self) -> Option<slint::SharedPixelBuffer<slint::Rgb8Pixel>> {
+        let tap = self.preview_tap.as_mut()?;
         if !tap.pending {
-            return false;
+            return None;
         }
+        let (w, h) = tap.size;
         unsafe {
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
             let res = self.ctx.Map(
@@ -891,29 +953,15 @@ impl Renderer {
                 Some(&mut map),
             );
             if res.is_err() {
-                return false;
+                return None;
             }
             let pitch = map.RowPitch as usize;
-            let base = map.pData as *const u8;
-            let row_bytes = (PREVIEW_W * 4) as usize;
-            let total = row_bytes * PREVIEW_H as usize;
-            if out.len() != total {
-                out.resize(total, 0);
-            }
-            for y in 0..PREVIEW_H as usize {
-                let row = std::slice::from_raw_parts(base.add(y * pitch), row_bytes);
-                let dst = &mut out[y * row_bytes..(y + 1) * row_bytes];
-                for (src, px) in row.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-                    // BGRA -> RGBA, force opaque alpha.
-                    px[0] = src[2];
-                    px[1] = src[1];
-                    px[2] = src[0];
-                    px[3] = 255;
-                }
-            }
+            let src = std::slice::from_raw_parts(map.pData as *const u8, pitch * h as usize);
+            let mut buf = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(w, h);
+            bgra_to_rgb(src, pitch, w as usize, h as usize, buf.make_mut_bytes());
             self.ctx.Unmap(&tap.staging, 0);
             tap.pending = false;
-            true
+            Some(buf)
         }
     }
 
@@ -1453,5 +1501,33 @@ mod tests {
         let b = layout(Fit::Center, (1920, 1080), (1080, 1920));
         assert_eq!((b.dst.w, b.dst.h), (1080, 1080));
         assert_eq!((b.src.w, b.src.h), (1080, 1080));
+    }
+
+    #[test]
+    fn bgra_rows_convert_to_rgb_with_padded_pitch_and_tail() {
+        // Odd width covers the scalar tail; padding covers RowPitch > width*4.
+        for width in [1usize, 3, 4, 5, 8, 13] {
+            let height = 3usize;
+            let pitch = width * 4 + 12;
+            let mut src = vec![0u8; pitch * height];
+            for y in 0..height {
+                for x in 0..width {
+                    let o = y * pitch + x * 4;
+                    src[o] = (x * 7 + y) as u8; // B
+                    src[o + 1] = (x * 3 + y * 5) as u8; // G
+                    src[o + 2] = (x + y * 11) as u8; // R
+                    src[o + 3] = 255;
+                }
+            }
+            let mut dst = vec![0u8; width * height * 3];
+            bgra_to_rgb(&src, pitch, width, height, &mut dst);
+            for y in 0..height {
+                for x in 0..width {
+                    let o = y * width * 3 + x * 3;
+                    let s = y * pitch + x * 4;
+                    assert_eq!(&dst[o..o + 3], &[src[s + 2], src[s + 1], src[s]], "w={width} x={x} y={y}");
+                }
+            }
+        }
     }
 }

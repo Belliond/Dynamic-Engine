@@ -51,32 +51,39 @@ pub enum EngineCommand {
     /// Library stage wants live preview frames (true only while it is on
     /// screen and showing the stage). No effect on the desktop present path.
     SetPreview(bool),
+    /// Preview readback resolution in physical pixels (clamped to 16..=1920
+    /// by 16..=1080). Changing it clears the published frame and rebuilds the tap.
+    SetPreviewSize(u32, u32),
     Shutdown,
 }
 
-/// Shared live-preview slot: the newest RGBA frame published by the engine
+/// Shared live-preview slot: the newest RGB8 frame published by the engine
 /// while the library stage is on screen, plus a generation counter so the UI
 /// only copies the pixels when a new frame actually arrived.
 #[derive(Default)]
 pub struct PreviewState {
     pub frame: Option<renderer::PreviewFrame>,
     pub seq: u64,
+    /// True while a published frame has not been read by the UI. The engine
+    /// stops capturing until the UI consumes it, so a stalled UI never makes
+    /// the engine do wasted readbacks.
+    pub unread: bool,
 }
 
 pub struct EngineHandle {
     pub tx: Sender<EngineCommand>,
     pub status: Arc<Mutex<EngineStatus>>,
     pub perf: Arc<Mutex<PerfInfo>>,
-    /// Newest live preview frame (RGBA8), published by the engine only while
+    /// Newest live preview frame (RGB8), published by the engine only while
     /// `SetPreview(true)` is active. Read by the UI refresh loop.
     pub preview: Arc<Mutex<PreviewState>>,
     pub join: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 /// How often the live preview is refreshed while the library stage is on
-/// screen. Only runs while `SetPreview(true)` is active; hidden windows do no
-/// preview work at all.
-const PREVIEW_INTERVAL: Duration = Duration::from_millis(33);
+/// screen (20 fps; matches the UI's 50 ms poll timer). Only runs while
+/// `SetPreview(true)` is active; hidden windows do no preview work at all.
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Whether the preview capture slot is due. A `None` deadline means "now".
 fn preview_capture_due(on: bool, now: Instant, next: Option<Instant>) -> bool {
@@ -198,6 +205,8 @@ struct Engine {
     preview: Arc<Mutex<PreviewState>>,
     /// Earliest time of the next preview capture while the stage is visible.
     next_preview_due: Option<Instant>,
+    /// Preview readback size in physical pixels, set by the UI from the stage DPI.
+    preview_size: (u32, u32),
 }
 
 impl Engine {
@@ -241,6 +250,7 @@ impl Engine {
             preview_armed: false,
             preview,
             next_preview_due: None,
+            preview_size: (renderer::DEFAULT_PREVIEW_W, renderer::DEFAULT_PREVIEW_H),
         }
     }
 
@@ -251,6 +261,7 @@ impl Engine {
             if guard.frame.take().is_some() || self.preview_live {
                 guard.seq = guard.seq.wrapping_add(1);
             }
+            guard.unread = false;
         }
         self.preview_live = false;
     }
@@ -278,7 +289,11 @@ impl Engine {
 
     /// True when a new preview frame should be captured on this tick.
     fn preview_due(&self, now: Instant) -> bool {
-        preview_capture_due(self.preview_on, now, self.next_preview_due)
+        if !self.preview_on {
+            return false;
+        }
+        let unread = self.preview.lock().map(|g| g.unread).unwrap_or(false);
+        preview_capture_due(!unread, now, self.next_preview_due)
     }
 
     /// True when the active media source keeps producing frames (video/GIF).
@@ -300,20 +315,17 @@ impl Engine {
         if !r.preview_pending() {
             return;
         }
+        let rgb = r.take_preview();
+        let Some(rgb) = rgb else {
+            return;
+        };
         let Ok(mut guard) = self.preview.lock() else {
             return;
         };
-        let frame = guard.frame.get_or_insert_with(|| renderer::PreviewFrame {
-            width: renderer::PREVIEW_W,
-            height: renderer::PREVIEW_H,
-            rgba: Vec::new(),
-        });
-        if r.take_preview_into(&mut frame.rgba) {
-            frame.width = renderer::PREVIEW_W;
-            frame.height = renderer::PREVIEW_H;
-            guard.seq = guard.seq.wrapping_add(1);
-            self.preview_live = true;
-        }
+        guard.frame = Some(renderer::PreviewFrame { rgb });
+        guard.seq = guard.seq.wrapping_add(1);
+        guard.unread = true;
+        self.preview_live = true;
     }
 
     /// Captures the current media frame into the preview target. Must run
@@ -458,6 +470,7 @@ impl Engine {
         let (_, _, vw, vh) = desktop::virtual_screen();
         let built = Renderer::new(hwnd, vw as u32, vh as u32).and_then(|mut r| {
             r.set_fit(self.fit);
+            r.set_preview_size(self.preview_size.0, self.preview_size.1);
             r.set_scene(self.scene)?;
             Ok(r)
         });
@@ -921,6 +934,18 @@ impl Engine {
                     }
                 }
             }
+            EngineCommand::SetPreviewSize(w, h) => {
+                let size = (w.clamp(16, 1920), h.clamp(16, 1080));
+                if size != self.preview_size {
+                    self.preview_size = size;
+                    if let Some(r) = self.renderer.as_mut() {
+                        r.set_preview_size(size.0, size.1);
+                    }
+                    if self.preview_on {
+                        self.clear_preview();
+                    }
+                }
+            }
             EngineCommand::Shutdown => return false,
         }
         true
@@ -1224,6 +1249,18 @@ mod tests {
     }
 
     #[test]
+    fn preview_waits_for_ui_to_consume_previous_frame() {
+        let s = Settings::default();
+        let mut e = test_engine(&s);
+        e.handle(EngineCommand::SetPreview(true));
+        let now = Instant::now() + Duration::from_millis(1);
+        e.preview.lock().unwrap().unread = true;
+        assert!(!e.preview_due(now));
+        e.preview.lock().unwrap().unread = false;
+        assert!(e.preview_due(now));
+    }
+
+    #[test]
     fn set_preview_toggles_and_clears_shared_frame() {
         let s = Settings::default();
         let mut e = test_engine(&s);
@@ -1232,9 +1269,10 @@ mod tests {
         {
             let mut guard = preview.lock().unwrap();
             guard.frame = Some(renderer::PreviewFrame {
-                width: renderer::PREVIEW_W,
-                height: renderer::PREVIEW_H,
-                rgba: vec![0; (renderer::PREVIEW_W * renderer::PREVIEW_H * 4) as usize],
+                rgb: slint::SharedPixelBuffer::new(
+                    renderer::DEFAULT_PREVIEW_W,
+                    renderer::DEFAULT_PREVIEW_H,
+                ),
             });
             guard.seq = 7;
         }
@@ -1259,6 +1297,7 @@ mod tests {
         let guard = preview.lock().unwrap();
         assert!(guard.frame.is_none());
         assert_eq!(guard.seq, 8);
+        assert!(!guard.unread);
         drop(guard);
         assert!(!e.preview_live);
     }
@@ -1271,9 +1310,7 @@ mod tests {
         e.handle(EngineCommand::SetPreview(true));
         e.preview_live = true;
         e.preview.lock().unwrap().frame = Some(renderer::PreviewFrame {
-            width: renderer::PREVIEW_W,
-            height: renderer::PREVIEW_H,
-            rgba: vec![0; 16],
+            rgb: slint::SharedPixelBuffer::new(4, 4),
         });
         e.paused = true;
         e.clear_stale_preview();
@@ -1281,6 +1318,34 @@ mod tests {
         assert!(e.preview.lock().unwrap().frame.is_none());
         // Still armed so the next capture happens right after resuming.
         assert!(e.preview_armed);
+    }
+
+    #[test]
+    fn preview_size_clamps_and_clears_when_changed() {
+        let s = Settings::default();
+        let mut e = test_engine(&s);
+        assert_eq!(e.preview_size, (renderer::DEFAULT_PREVIEW_W, renderer::DEFAULT_PREVIEW_H));
+        e.handle(EngineCommand::SetPreview(true));
+        e.preview_live = true;
+        e.preview.lock().unwrap().frame = Some(renderer::PreviewFrame {
+            rgb: slint::SharedPixelBuffer::new(4, 4),
+        });
+        // Same size: no clear.
+        e.handle(EngineCommand::SetPreviewSize(960, 540));
+        assert!(e.preview_live);
+        assert!(e.preview.lock().unwrap().frame.is_some());
+        // New size: stored, clamped, published frame cleared, capture re-armed.
+        e.handle(EngineCommand::SetPreviewSize(5000, 4));
+        assert_eq!(e.preview_size, (1920, 16));
+        assert!(!e.preview_live);
+        assert!(e.preview.lock().unwrap().frame.is_none());
+        assert!(e.preview_armed);
+        assert!(e.preview_on);
+        // While preview is off only the stored size changes.
+        e.handle(EngineCommand::SetPreview(false));
+        e.handle(EngineCommand::SetPreviewSize(1200, 675));
+        assert_eq!(e.preview_size, (1200, 675));
+        assert!(e.next_preview_due.is_none());
     }
 
     #[test]

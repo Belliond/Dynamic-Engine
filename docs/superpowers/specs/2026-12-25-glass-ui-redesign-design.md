@@ -113,20 +113,26 @@ or CPU load.
 
 ### 2. Desktop preview stage (inside the window)
 
-A 16:9 stage (max 960 wide) mirrors the current settings with real data. While
-the library window is on screen (visible, not minimized, not DWM-cloaked and not
-covered), the stage shows the live engine output at ~30 fps; hidden/minimized/
-covered it does no preview work and falls back to static art:
+A fixed 960×540 (16:9) stage centered like the reference mirrors the current
+settings with real data. While the library window is on screen (visible, not
+minimized, not DWM-cloaked and not covered), the stage shows the live engine
+output at 20 fps; hidden/minimized/covered it does no preview work and falls
+back to static art:
 
 - Backdrop: while live, the engine captures the actual presented frame (media
-  blit or procedural scene shader) into a 640×360 offscreen target, reads it
-  back non-blocking, and the UI draws it over the static art. Live capture is
-  gated by `EngineCommand::SetPreview(bool)` and the UI preview timer only runs
-  while on screen, so the hidden window adds zero engine/CPU work. Fallback
-  (engine not presentable, or preview off): static gradient/shape rendering of
-  the selected scene; for "My Desktop" a card with the active library
-  wallpaper's name and the wallpaper's own image when it is a still image, or a
-  one-shot Windows shell thumbnail for videos/GIFs; no fake desktop screenshot.
+  blit or procedural scene shader) into an offscreen target sized to the
+  stage's physical pixels (960×540 at 100 %, capped at 1920×1080 with the 16:9
+  ratio preserved), reads it back non-blocking as RGB8, and the UI draws it as
+  one opaque Image over the static art. The engine captures only after the UI
+  has consumed the previous frame (shared `unread` flag) and both the engine
+  cadence and the UI poll timer are 50 ms, so a stalled or hidden UI never
+  causes wasted readbacks or redraws. Live capture is gated by
+  `EngineCommand::SetPreview(bool)` / `SetPreviewSize`, so the hidden window
+  adds zero engine/CPU work. Fallback (engine not presentable, or preview
+  off): static gradient/shape rendering of the selected scene; for "My
+  Desktop" a card with the active library wallpaper's name and the wallpaper's
+  own image when it is a still image, or a one-shot Windows shell thumbnail for
+  videos/GIFs; no fake desktop screenshot.
 - Taskbar strip: follows the HTML rules — hidden when scene is My Desktop, the
   taskbar module is on, mode is Clear and Floating is off; module off = opaque
   fallback bar; otherwise tint = selected tone, alpha = Clear `min(opacity,15)%`,

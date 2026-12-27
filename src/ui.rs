@@ -96,23 +96,15 @@ pub fn on_screen(window: &LibraryWindow) -> bool {
 /// preview timer while the window is on screen; does nothing otherwise.
 pub fn refresh_preview(window: &LibraryWindow, core: &AppCore) {
     let (seq, image) = {
-        let state = core.engine.preview.lock().unwrap();
+        let mut state = core.engine.preview.lock().unwrap();
         let seq = state.seq;
         if seq == *PREVIEW_SEQ.lock().unwrap() {
             return;
         }
-        let image = state.frame.as_ref().and_then(|f| {
-            let expected = (f.width as usize) * (f.height as usize) * 4;
-            if f.width == 0 || f.height == 0 || f.rgba.len() != expected {
-                return None;
-            }
-            let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
-                &f.rgba,
-                f.width,
-                f.height,
-            );
-            Some(slint::Image::from_rgba8(buf))
-        });
+        // Tell the engine its frame was consumed so the next one is captured;
+        // an unread frame stops further captures (no wasted engine work).
+        state.unread = false;
+        let image = state.frame.as_ref().map(|f| slint::Image::from_rgb8(f.rgb.clone()));
         (seq, image)
     };
     *PREVIEW_SEQ.lock().unwrap() = seq;
@@ -126,6 +118,16 @@ pub fn refresh_preview(window: &LibraryWindow, core: &AppCore) {
             window.set_preview_ready(false);
         }
     }
+}
+
+/// Physical pixel size of the live preview for a DPI scale: the fixed 960x540
+/// logical stage one-to-one, capped at 1920x1080 with the ratio preserved.
+pub fn preview_pixel_size(scale: f64) -> (u32, u32) {
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let w = (960.0 * scale).round();
+    let h = (540.0 * scale).round();
+    let cap = (1920.0 / w).min(1080.0 / h).min(1.0);
+    (((w * cap).round()).max(16.0) as u32, ((h * cap).round()).max(16.0) as u32)
 }
 
 pub fn focus_library(window: &LibraryWindow) {
@@ -815,5 +817,21 @@ pub fn refresh_library(window: &LibraryWindow, core: &AppCore) {
                 window.set_still_image_ready(false);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_pixel_size_matches_stage_and_caps_at_1080p() {
+        assert_eq!(preview_pixel_size(1.0), (960, 540));
+        assert_eq!(preview_pixel_size(1.25), (1200, 675));
+        assert_eq!(preview_pixel_size(1.5), (1440, 810));
+        assert_eq!(preview_pixel_size(2.0), (1920, 1080));
+        assert_eq!(preview_pixel_size(2.25), (1920, 1080));
+        assert_eq!(preview_pixel_size(3.0), (1920, 1080));
+        assert_eq!(preview_pixel_size(1.1), (1056, 594));
     }
 }

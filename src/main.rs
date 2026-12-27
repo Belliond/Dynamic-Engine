@@ -93,6 +93,10 @@ fn run() -> anyhow::Result<()> {
     let preview_core = core.clone();
     let mut lib_focused = false;
     let mut preview_active = false;
+    let mut preview_size = (0u32, 0u32);
+    // 20 fps preview polling; matches the engine's capture cadence so each
+    // poll gets a fresh frame without making the software renderer busy.
+    const PREVIEW_POLL: Duration = Duration::from_millis(50);
     timer.start(
         TimerMode::Repeated,
         Duration::from_millis(100),
@@ -126,26 +130,34 @@ fn run() -> anyhow::Result<()> {
                 let on_screen = ui::on_screen(&w);
                 if on_screen != preview_active {
                     preview_active = on_screen;
-                    let _ = timer_core.engine.tx.send(EngineCommand::SetPreview(on_screen));
                     if on_screen {
+                        let size = ui::preview_pixel_size(w.window().scale_factor() as f64);
+                        preview_size = size;
+                        let _ = timer_core.engine.tx.send(EngineCommand::SetPreviewSize(size.0, size.1));
+                        let _ = timer_core.engine.tx.send(EngineCommand::SetPreview(true));
                         let pw = preview_weak.clone();
                         let pc = preview_core.clone();
-                        preview_timer.start(
-                            TimerMode::Repeated,
-                            Duration::from_millis(33),
-                            move || {
-                                if let Some(w) = pw.upgrade() {
-                                    ui::refresh_preview(&w, &pc);
-                                }
-                            },
-                        );
+                        preview_timer.start(TimerMode::Repeated, PREVIEW_POLL, move || {
+                            if let Some(w) = pw.upgrade() {
+                                ui::refresh_preview(&w, &pc);
+                            }
+                        });
                     } else {
+                        let _ = timer_core.engine.tx.send(EngineCommand::SetPreview(false));
                         preview_timer.stop();
+                        preview_size = (0, 0);
                     }
                 }
                 // Hidden library: nothing to refresh; skip the settings clone, row
                 // diffing and RAM query while the window is not on screen.
                 if on_screen {
+                    // Follow DPI changes (e.g. moved to another monitor) so the
+                    // engine readback stays one-to-one with the stage pixels.
+                    let size = ui::preview_pixel_size(w.window().scale_factor() as f64);
+                    if size != preview_size {
+                        preview_size = size;
+                        let _ = timer_core.engine.tx.send(EngineCommand::SetPreviewSize(size.0, size.1));
+                    }
                     ui::refresh_library(&w, &timer_core);
                 }
             }

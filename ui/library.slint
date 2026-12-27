@@ -486,22 +486,27 @@ export component LibraryWindow inherits Window {
                         }
                     }
 
-                    // 16:9 stage
+                    // Fixed 960x540 (16:9) stage, centered like the reference.
                     Rectangle {
-                        height: min(540px, max(320px, (root.width - 84px) * 9 / 16));
-                        border-radius: 16px;
-                        border-width: 1px;
-                        border-color: #FFFFFF1A;
-                        background: #050911;
-                        clip: true;
-                        stage := Rectangle {
+                        height: 540px;
+                        Rectangle {
+                            x: (parent.width - 960px) / 2;
+                            y: 0;
+                            width: 960px;
+                            height: 540px;
+                            border-radius: 16px;
+                            border-width: 1px;
+                            border-color: #FFFFFF1A;
+                            background: #050911;
+                            clip: true;
+                            stage := Rectangle {
                             x: 0;
                             y: 0;
                             width: parent.width;
                             height: parent.height;
 
                             // Scene art (static procedural renders, no timers).
-                            if root.scene-index == 0 : Rectangle {
+                            if root.scene-index == 0 && !root.preview-ready : Rectangle {
                                 width: parent.width;
                                 height: parent.height;
                                 background: #060B15;
@@ -529,7 +534,7 @@ export component LibraryWindow inherits Window {
                                     }
                                 }
                             }
-                            if root.scene-index == 1 : Rectangle {
+                            if root.scene-index == 1 && !root.preview-ready : Rectangle {
                                 width: parent.width;
                                 height: parent.height;
                                 background: @linear-gradient(160deg, #040812 0%, #09162B 55%, #050B16 100%);
@@ -550,7 +555,7 @@ export component LibraryWindow inherits Window {
                                     background: #9B8CFF17;
                                 }
                             }
-                            if root.scene-index == 2 : Rectangle {
+                            if root.scene-index == 2 && !root.preview-ready : Rectangle {
                                 width: parent.width;
                                 height: parent.height;
                                 background: #050A14;
@@ -569,7 +574,7 @@ export component LibraryWindow inherits Window {
                                     background: #FFFFFF0A;
                                 }
                             }
-                            if root.scene-index == 3 : Rectangle {
+                            if root.scene-index == 3 && !root.preview-ready : Rectangle {
                                 width: parent.width;
                                 height: parent.height;
                                 background: @linear-gradient(180deg, #040811 0%, #0C1B33 100%);
@@ -598,7 +603,7 @@ export component LibraryWindow inherits Window {
                                     border-radius: parent.width;
                                 }
                             }
-                            if root.scene-index == 4 : Rectangle {
+                            if root.scene-index == 4 && !root.preview-ready : Rectangle {
                                 width: parent.width;
                                 height: parent.height;
                                 background: @linear-gradient(170deg, #04070F 0%, #091426 100%);
@@ -612,14 +617,15 @@ export component LibraryWindow inherits Window {
                                 }
                             }
 
-                            // Live preview frame (engine readback, 640x360 RGBA).
-                            // Covers the static art while frames are arriving;
-                            // hidden automatically when the engine has none.
+                            // Live preview frame (engine readback, RGB8, one-to-one with
+                            // the stage's physical pixels at standard DPI).
                             if root.preview-ready : Image {
+                                x: 0;
+                                y: 0;
                                 width: parent.width;
                                 height: parent.height;
                                 source: root.preview-image;
-                                image-fit: cover;
+                                image-fit: fill;
                             }
 
                             // Taskbar strip
@@ -917,6 +923,7 @@ export component LibraryWindow inherits Window {
                                         vertical-alignment: center;
                                     }
                                 }
+                            }
                             }
                         }
                     }
