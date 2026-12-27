@@ -643,6 +643,16 @@ pub fn refresh_library(window: &LibraryWindow, core: &AppCore) {
     set_f32(window.get_dpi_scale(), dpi, |v| window.set_dpi_scale(v));
     let (day, date, time) =
         crate::clock::preview_text(settings.clock_24h, &settings.clock_date_format);
+    set_f32(
+        window.get_clock_half_w(),
+        crate::clock::content_half_w(&day) as f32,
+        |v| window.set_clock_half_w(v),
+    );
+    set_f32(
+        window.get_clock_half_h(),
+        crate::clock::content_half_h() as f32,
+        |v| window.set_clock_half_h(v),
+    );
     set_str(window.get_clock_day(), day, |v| window.set_clock_day(v));
     set_str(window.get_clock_date(), date, |v| window.set_clock_date(v));
     set_str(window.get_clock_time(), time, |v| window.set_clock_time(v));

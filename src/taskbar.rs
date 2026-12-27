@@ -444,11 +444,49 @@ fn run() {
     }
 }
 
+/// FNV-1a of the tap binary so each build gets a distinct module file name.
+fn tap_hash(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Explorer keeps an injected tap module mapped until it exits, and Windows
+/// reuses the loaded module for the same DLL name. Loading a content-hashed
+/// copy from %TEMP% lets an updated build take effect without restarting
+/// Explorer.
 fn load_tap() -> Option<HMODULE> {
-    let path = std::env::current_exe()
+    let src = std::env::current_exe()
         .ok()?
         .parent()?
         .join(DLL_NAME);
+    let bytes = std::fs::read(&src).ok()?;
+    let name = format!("dynamic_engine_tap_{:016x}.dll", tap_hash(&bytes));
+    let path = std::env::temp_dir().join(&name);
+    let present = std::fs::metadata(&path).is_ok_and(|m| m.len() as usize == bytes.len());
+    if !present {
+        let tmp = path.with_extension("tmp");
+        if let Err(e) = std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, &path)) {
+            log(&format!("copying tap to {} failed: {e}", path.display()));
+            return None;
+        }
+    }
+    // Best-effort cleanup of older build copies still unlocked.
+    if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
+        for entry in entries.flatten() {
+            let file = entry.file_name();
+            let Some(file) = file.to_str() else { continue };
+            if file.starts_with("dynamic_engine_tap_")
+                && file.ends_with(".dll")
+                && file != name
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
     let wide: Vec<u16> = path
         .as_os_str()
         .encode_wide()

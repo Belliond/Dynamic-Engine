@@ -23,6 +23,38 @@ const HEIGHT: f32 = 310.0;
 const TIMER_MS: u64 = 200;
 const KEY_COLOR: u32 = 0x000000;
 
+// Visible text stack inside the 1100x310 canvas has big transparent padding.
+// Clamping against the content extent (not the canvas) lets the text itself be
+// dragged flush with the work-area edges. Widths are HarfBuzz-shaped advances
+// of the embedded fonts at 110px (day line always widest; date/time max ~302px).
+const DAY_LETTER_SPACING: f32 = 8.0;
+const DAY_ADVANCE_ANURATI: [f32; 7] = [
+    464.97, 522.72, 499.07, 724.57, 556.27, 395.01, 586.74,
+];
+const DAY_ADVANCE_QUICKSAND: [f32; 7] = [
+    433.29, 463.65, 484.22, 663.96, 575.96, 376.86, 561.66,
+];
+// (110*1.2 + 30*1.25 + 36*1.25 + 2*2) / 2 with a small safety margin.
+const CONTENT_HALF_H: f32 = 112.0;
+const CONTENT_MARGIN: f32 = 2.0;
+
+/// Half-width of the visible text stack in base canvas units (for the current day).
+pub(crate) fn content_half_w(day: &str) -> f32 {
+    let advances = if day_font() == "Anurati" {
+        &DAY_ADVANCE_ANURATI
+    } else {
+        &DAY_ADVANCE_QUICKSAND
+    };
+    let idx = DAY_NAMES.iter().position(|d| *d == day).unwrap_or(0);
+    let glyphs = DAY_NAMES[idx].chars().count() as f32;
+    (advances[idx] + DAY_LETTER_SPACING * (glyphs - 1.0)) / 2.0 + CONTENT_MARGIN
+}
+
+/// Half-height of the visible text stack in base canvas units.
+pub(crate) fn content_half_h() -> f32 {
+    CONTENT_HALF_H
+}
+
 const DAY_NAMES: [&str; 7] = [
     "SUNDAY",
     "MONDAY",
@@ -332,8 +364,8 @@ impl ClockCtx {
         let w = (WIDTH * factor * dpi).round() as i32;
         let h = (HEIGHT * factor * dpi).round() as i32;
         let (wx, wy, ww, wh) = crate::island::primary_work_area();
-        let max_x = (ww as f32 / 2.0 - WIDTH * factor * dpi / 2.0).max(0.0);
-        let max_y = (wh as f32 / 2.0 - HEIGHT * factor * dpi / 2.0).max(0.0);
+        let max_x = (ww as f32 / 2.0 - content_half_w(&day) * factor * dpi).max(0.0);
+        let max_y = (wh as f32 / 2.0 - content_half_h() * factor * dpi).max(0.0);
         let cx = wx as f32 + ww as f32 / 2.0 + (clock_x as f32).clamp(-max_x, max_x);
         let cy = wy as f32 + wh as f32 / 2.0 + (clock_y as f32).clamp(-max_y, max_y);
         let mut origin = POINT { x: 0, y: 0 };
@@ -444,5 +476,21 @@ mod tests {
         assert_eq!(format_time(&midnight, false), "- 12:09 AM -");
         let noon = SYSTEMTIME { wHour: 12, wMinute: 0, ..t };
         assert_eq!(format_time(&noon, false), "- 12:00 PM -");
+    }
+
+    #[test]
+    fn content_extent_stays_inside_canvas_and_covers_text() {
+        // Every day name fits inside the canvas but allows the text close to the edge.
+        for day in DAY_NAMES {
+            let half_w = content_half_w(day);
+            assert!(half_w > 200.0 && half_w < WIDTH / 2.0, "{day}: {half_w}");
+        }
+        // Wider names get a larger extent.
+        assert!(content_half_w("WEDNESDAY") > content_half_w("SUNDAY"));
+        assert!(content_half_w("FRIDAY") < content_half_w("SUNDAY"));
+        let half_h = content_half_h();
+        assert!(half_h > 100.0 && half_h < HEIGHT / 2.0);
+        // The widest text must still fit in the default 1920px work area.
+        assert!(WIDTH * 0.5 < content_half_w("WEDNESDAY") + 1920.0 / 2.0);
     }
 }

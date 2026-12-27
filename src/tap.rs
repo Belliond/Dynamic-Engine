@@ -1175,7 +1175,10 @@ unsafe fn apply_message(taskbar: HWND, packed: u32, rgb: u32, caller_pid: u32) -
                             com_release(brush);
                         }
                     }
-                } else if was_brush {
+                } else if was_brush || border_info.applied == 0 {
+                    // First apply (or border just turned off): Explorer's default
+                    // hairline stroke stays visible through a clear taskbar unless
+                    // it is replaced by a transparent brush.
                     if let Some(brush) = create_transparent_brush() {
                         let hr = ((*bvtbl).set_fill)(bshape, brush);
                         if hr.0 >= 0 {

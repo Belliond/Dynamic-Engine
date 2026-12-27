@@ -86,6 +86,10 @@ export component LibraryWindow inherits Window {
     in-out property <string> clock-date: "24 DEC 2026";
     in-out property <string> clock-time: "- 20:55 -";
     in-out property <string> clock-day-font: "Quicksand";
+    // Visible text extent in base canvas units (pushed from Rust so drag limits
+    // match the desktop window instead of the padded 1100x310 canvas).
+    in-out property <float> clock-half-w: 350;
+    in-out property <float> clock-half-h: 112;
 
     // ---- Live telemetry / preview values ----
     in-out property <string> navbar-ram: "— MB";
@@ -143,12 +147,16 @@ export component LibraryWindow inherits Window {
     property <length> preview-w: 1px * (root.work-width * root.preview-fit);
     property <length> preview-h: 1px * (root.work-height * root.preview-fit);
     property <float> preview-clock-scale: (root.clock-scale / 100) * root.dpi-scale * root.preview-fit;
-    property <float> clock-limit-x: max(0, root.work-width / 2 - 550 * (root.clock-scale / 100) * root.dpi-scale);
-    property <float> clock-limit-y: max(0, root.work-height / 2 - 155 * (root.clock-scale / 100) * root.dpi-scale);
+    property <float> clock-limit-x: max(0, root.work-width / 2 - root.clock-half-w * (root.clock-scale / 100) * root.dpi-scale);
+    property <float> clock-limit-y: max(0, root.work-height / 2 - root.clock-half-h * (root.clock-scale / 100) * root.dpi-scale);
     property <float> clock-effective-x: clamp(root.clock-x, -root.clock-limit-x, root.clock-limit-x);
     property <float> clock-effective-y: clamp(root.clock-y, -root.clock-limit-y, root.clock-limit-y);
     property <float> drag-start-x: 0;
     property <float> drag-start-y: 0;
+    // Window-relative press point: TouchArea-local mouse coords shift as the
+    // clock moves, which halved and jittered the drag.
+    property <length> drag-press-x: 0px;
+    property <length> drag-press-y: 0px;
     // Same mapping for the 960x540 Overview stage preview.
     property <float> stage-fit: min(960 / max(1, root.work-width), 540 / max(1, root.work-height));
     property <float> stage-clock-scale: (root.clock-scale / 100) * root.dpi-scale * root.stage-fit;
@@ -924,12 +932,14 @@ export component LibraryWindow inherits Window {
                                         if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
                                             root.drag-start-x = root.clock-effective-x;
                                             root.drag-start-y = root.clock-effective-y;
+                                            root.drag-press-x = self.absolute-position.x + self.mouse-x;
+                                            root.drag-press-y = self.absolute-position.y + self.mouse-y;
                                         }
                                     }
                                     moved => {
                                         if (self.pressed) {
-                                            root.clock-x = clamp(root.drag-start-x + (self.mouse-x - self.pressed-x) / 1px / root.stage-fit, -root.clock-limit-x, root.clock-limit-x);
-                                            root.clock-y = clamp(root.drag-start-y + (self.mouse-y - self.pressed-y) / 1px / root.stage-fit, -root.clock-limit-y, root.clock-limit-y);
+                                            root.clock-x = clamp(root.drag-start-x + (self.absolute-position.x + self.mouse-x - root.drag-press-x) / 1px / root.stage-fit, -root.clock-limit-x, root.clock-limit-x);
+                                            root.clock-y = clamp(root.drag-start-y + (self.absolute-position.y + self.mouse-y - root.drag-press-y) / 1px / root.stage-fit, -root.clock-limit-y, root.clock-limit-y);
                                             root.clock-moved(root.clock-x, root.clock-y);
                                         }
                                     }
@@ -1470,12 +1480,14 @@ export component LibraryWindow inherits Window {
                                                 if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
                                                     root.drag-start-x = root.clock-effective-x;
                                                     root.drag-start-y = root.clock-effective-y;
+                                                    root.drag-press-x = self.absolute-position.x + self.mouse-x;
+                                                    root.drag-press-y = self.absolute-position.y + self.mouse-y;
                                                 }
                                             }
                                             moved => {
                                                 if (self.pressed) {
-                                                    root.clock-x = clamp(root.drag-start-x + (self.mouse-x - self.pressed-x) / 1px / root.preview-fit, -root.clock-limit-x, root.clock-limit-x);
-                                                    root.clock-y = clamp(root.drag-start-y + (self.mouse-y - self.pressed-y) / 1px / root.preview-fit, -root.clock-limit-y, root.clock-limit-y);
+                                                    root.clock-x = clamp(root.drag-start-x + (self.absolute-position.x + self.mouse-x - root.drag-press-x) / 1px / root.preview-fit, -root.clock-limit-x, root.clock-limit-x);
+                                                    root.clock-y = clamp(root.drag-start-y + (self.absolute-position.y + self.mouse-y - root.drag-press-y) / 1px / root.preview-fit, -root.clock-limit-y, root.clock-limit-y);
                                                     root.clock-moved(root.clock-x, root.clock-y);
                                                 }
                                             }
