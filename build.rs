@@ -13,6 +13,7 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/fonts/JetBrainsMono-Regular.ttf");
     println!("cargo:rerun-if-changed=assets/logo.png");
     println!("cargo:rerun-if-changed=assets/app.rc");
+    println!("cargo:rerun-if-changed=assets/app.manifest");
     if std::path::Path::new("assets/app.rc").exists() {
         // Compile the Win32 resource (app icon) with the MinGW windres available in PATH.
         let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");

@@ -183,13 +183,16 @@ impl ClockCtx {
     /// Builds a fresh Slint window with its HWND created hidden by the event loop
     /// until `tick` parents it to the desktop host and shows it.
     fn new_window() -> anyhow::Result<ClockWindow> {
-        let window = ClockWindow::new()?;
-        window.set_day_font(SharedString::from(day_font()));
-        // Show then hide before the event loop: winit still creates the HWND at
-        // startup, but never presents it as a top-level window.
-        window.show()?;
-        window.hide()?;
-        Ok(window)
+        let parent = desktop::find_host().ok().map(|h| h.hwnd);
+        desktop::with_slint_parent(parent, || {
+            let window = ClockWindow::new()?;
+            window.set_day_font(SharedString::from(day_font()));
+            // Create as a child of the desktop host right away; show then hide
+            // before the event loop so winit creates the HWND without presenting it.
+            window.show()?;
+            window.hide()?;
+            Ok(window)
+        })
     }
 
     fn ensure_window(&self) -> bool {
@@ -235,6 +238,11 @@ impl ClockCtx {
             return false;
         };
         if self.hwnd.get() == hwnd.0 as isize && self.host.borrow().is_some() {
+            // winit re-syncs its flags after the first show and strips our layered
+            // styles; re-apply them and re-show/reposition.
+            if desktop::keep_child_layered(hwnd) {
+                self.applied.borrow_mut().positioned = false;
+            }
             return true;
         }
         let Ok(host) = desktop::find_host() else {

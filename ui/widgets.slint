@@ -55,11 +55,21 @@ export component WidgetWindow inherits Window {
         if root.kind == 1 : VerticalLayout {
             padding: 10px;
             spacing: 6px;
-            Text {
-                text: "CPU";
-                color: #ffffff80;
-                font-family: "JetBrains Mono";
-                font-size: 10.5px;
+            HorizontalLayout {
+                Text {
+                    text: "CPU";
+                    color: #ffffff80;
+                    font-family: "JetBrains Mono";
+                    font-size: 10.5px;
+                }
+                Text {
+                    text: root.line1;
+                    color: #ffffffe6;
+                    font-family: "JetBrains Mono";
+                    font-size: 10.5px;
+                    horizontal-stretch: 1.0;
+                    horizontal-alignment: right;
+                }
             }
             Rectangle {
                 height: 2px;
@@ -71,23 +81,21 @@ export component WidgetWindow inherits Window {
                     background: #ffffffcc;
                 }
             }
-            Text {
-                text: root.line1;
-                color: #ffffffe6;
-                font-family: "JetBrains Mono";
-                font-size: 10.5px;
-            }
-            Text {
-                text: "RAM";
-                color: #ffffff80;
-                font-family: "JetBrains Mono";
-                font-size: 10.5px;
-            }
-            Text {
-                text: root.ram-text;
-                color: #ffffffe6;
-                font-family: "JetBrains Mono";
-                font-size: 10.5px;
+            HorizontalLayout {
+                Text {
+                    text: "RAM";
+                    color: #ffffff80;
+                    font-family: "JetBrains Mono";
+                    font-size: 10.5px;
+                }
+                Text {
+                    text: root.ram-text;
+                    color: #ffffffe6;
+                    font-family: "JetBrains Mono";
+                    font-size: 10.5px;
+                    horizontal-stretch: 1.0;
+                    horizontal-alignment: right;
+                }
             }
         }
 

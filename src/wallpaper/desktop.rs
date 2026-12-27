@@ -9,6 +9,8 @@
 //! We never touch Explorer's windows: only our own window is reparented and resized.
 
 use anyhow::{anyhow, Result};
+use std::num::NonZeroIsize;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
@@ -31,6 +33,38 @@ pub struct Host {
 
 pub fn host_alive(host: HWND) -> bool {
     unsafe { IsWindow(Some(host)).as_bool() }
+}
+
+/// Parent HWND for the next Slint window created on this thread (0 = top-level).
+/// Desktop clock/widgets are created as native children from birth so Windows
+/// never registers a top-level title bar that DWM can leave behind after a
+/// later reparent (the ghost "Dynamic Engine" strip on Win+D).
+static SLINT_PARENT: AtomicIsize = AtomicIsize::new(0);
+
+/// Runs `f` with the next Slint window parented to `parent` at creation.
+pub fn with_slint_parent<T>(parent: Option<HWND>, f: impl FnOnce() -> T) -> T {
+    SLINT_PARENT.store(parent.map_or(0, |h| h.0 as isize), Ordering::Relaxed);
+    let out = f();
+    SLINT_PARENT.store(0, Ordering::Relaxed);
+    out
+}
+
+/// Winit window-attributes hook: child windows get the parent and no frame.
+pub fn winit_attributes(
+    attrs: slint::winit_030::winit::window::WindowAttributes,
+) -> slint::winit_030::winit::window::WindowAttributes {
+    let Some(parent) = NonZeroIsize::new(SLINT_PARENT.load(Ordering::Relaxed)) else {
+        return attrs;
+    };
+    let handle =
+        slint::winit_030::winit::raw_window_handle::Win32WindowHandle::new(parent);
+    let raw = slint::winit_030::winit::raw_window_handle::RawWindowHandle::Win32(handle);
+    // Safety: only used for CreateWindowExW on this thread right now.
+    unsafe {
+        attrs
+            .with_parent_window(Some(raw))
+            .with_decorations(false)
+    }
 }
 
 unsafe fn find_defview_elsewhere() -> Option<HWND> {
@@ -86,6 +120,37 @@ pub fn find_host() -> Result<Host> {
     }
 }
 
+/// Restores the click-through layered child styles that winit overwrites when it
+/// re-syncs its own window flags. Cheap enough to call from the existing timer;
+/// returns true when it had to fix the window.
+fn fix_ex_style(ex: isize) -> Option<isize> {
+    let want = WS_EX_LAYERED.0 as isize
+        | WS_EX_TRANSPARENT.0 as isize
+        | WS_EX_NOACTIVATE.0 as isize
+        | WS_EX_TOOLWINDOW.0 as isize;
+    (ex & want != want).then(|| (ex | want) & !(WS_EX_APPWINDOW.0 as isize))
+}
+
+/// Adding WS_EX_LAYERED to a child window only works when the executable's
+/// manifest declares a supportedOS (see assets/app.manifest); without it Windows
+/// applies legacy compatibility shims and silently drops the bit.
+pub fn keep_child_layered(hwnd: HWND) -> bool {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let Some(new_ex) = fix_ex_style(ex) else {
+            return false;
+        };
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
+        let _ = SetLayeredWindowAttributes(
+            hwnd,
+            windows::Win32::Foundation::COLORREF(0),
+            255,
+            LWA_COLORKEY,
+        );
+        true
+    }
+}
+
 /// Styles, sizes and shows `hwnd` (already a child of `host`) as the desktop layer.
 pub fn place(hwnd: HWND, host: Host) -> Result<()> {
     unsafe {
@@ -114,9 +179,12 @@ pub fn place(hwnd: HWND, host: Host) -> Result<()> {
         let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
         let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
         let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+        // Always bottom of the host's child stack: the desktop clock and widgets
+        // are siblings parented into the same host and must stay above the
+        // wallpaper regardless of which window attached first.
         SetWindowPos(
             hwnd,
-            host.behind,
+            Some(HWND_BOTTOM),
             vx - host_rect.left,
             vy - host_rect.top,
             vw,
@@ -212,6 +280,30 @@ fn covers(window: RECT, monitor: RECT) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_declares_supported_os_for_layered_children() {
+        // Without a supportedOS manifest entry Windows drops WS_EX_LAYERED on child windows.
+        assert!(include_str!("../../assets/app.manifest").contains("supportedOS"));
+    }
+
+    #[test]
+    fn layered_child_styles_are_restored_once() {
+        // winit's bare popup style: only WS_EX_ACCEPTFILES survived.
+        let want = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0) as isize;
+        let fixed = fix_ex_style(0x10 | WS_EX_APPWINDOW.0 as isize).unwrap();
+        assert_eq!(fixed, want | 0x10);
+        assert_eq!(fix_ex_style(fixed), None);
+    }
+
+    #[test]
+    fn slint_parent_only_applies_while_creating() {
+        let dummy = HWND(1 as *mut std::ffi::c_void);
+        with_slint_parent(Some(dummy), || {
+            assert_eq!(SLINT_PARENT.load(Ordering::Relaxed), 1);
+        });
+        assert_eq!(SLINT_PARENT.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn only_a_window_that_reaches_every_edge_is_fullscreen() {

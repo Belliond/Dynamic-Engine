@@ -67,6 +67,11 @@ fn run() -> anyhow::Result<()> {
             windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         )
     };
+    // Desktop clock/widgets are created as children of the desktop host from
+    // creation (see desktop::with_slint_parent).
+    slint::BackendSelector::new()
+        .with_winit_window_attributes_hook(wallpaper::desktop::winit_attributes)
+        .select()?;
     let settings = Settings::load();
     // `taskbar` keeps the last non-off mode; `module_taskbar` decides whether it applies.
     taskbar::start(taskbar::Appearance::from_settings(&settings));

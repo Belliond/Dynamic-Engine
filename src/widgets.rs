@@ -150,16 +150,19 @@ struct WidgetsCtx {
 }
 
 fn new_window(kind: i32) -> anyhow::Result<WidgetWindow> {
-    let window = WidgetWindow::new()?;
-    window.set_kind(kind);
-    let (w, h) = SIZES[kind as usize];
-    window.set_win_width(w);
-    window.set_win_height(h);
-    // Show then hide before the event loop: winit creates the HWND, but never
-    // presents it as a top-level window.
-    window.show()?;
-    window.hide()?;
-    Ok(window)
+    let parent = desktop::find_host().ok().map(|h| h.hwnd);
+    desktop::with_slint_parent(parent, || {
+        let window = WidgetWindow::new()?;
+        window.set_kind(kind);
+        let (w, h) = SIZES[kind as usize];
+        window.set_win_width(w);
+        window.set_win_height(h);
+        // Create as a child of the desktop host right away; show then hide
+        // before the event loop so winit creates the HWND without presenting it.
+        window.show()?;
+        window.hide()?;
+        Ok(window)
+    })
 }
 
 impl WidgetsCtx {
@@ -201,6 +204,11 @@ impl WidgetsCtx {
             return false;
         };
         if slot.hwnd.get() == hwnd.0 as isize && slot.host.borrow().is_some() {
+            // winit re-syncs its flags after the first show and strips our layered
+            // styles; re-apply them and re-show/reposition.
+            if desktop::keep_child_layered(hwnd) {
+                slot.positioned.set(false);
+            }
             return true;
         }
         let Ok(host) = desktop::find_host() else {
