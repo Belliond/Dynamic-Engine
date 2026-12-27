@@ -21,6 +21,7 @@ use windows::Win32::UI::Controls::Dialogs::{
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetClientRect, GetWindowRect, IsIconic, IsWindowVisible, SetForegroundWindow,
     SetWindowPos, ShowWindow, WindowFromPoint, GA_ROOT, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
@@ -398,7 +399,14 @@ pub fn create_library(core: Arc<AppCore>) -> anyhow::Result<LibraryWindow> {
     let c = core.clone();
     window.on_clock_toggled(move |on| c.set_clock_enabled(on));
     let c = core.clone();
-    window.on_clock_moved(move |x, y| c.set_clock_position(x.round() as i32, y.round() as i32));
+    window.on_clock_moved(move |x, y| {
+        // A drag released outside the window can leave TouchArea pressed; only
+        // accept moves while the physical left button is actually down.
+        if unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000 == 0 {
+            return;
+        }
+        c.set_clock_position(x.round() as i32, y.round() as i32);
+    });
     let c = core.clone();
     window.on_clock_scale_changed(move |v| c.set_clock_scale(v.round() as i32));
     let c = core.clone();
