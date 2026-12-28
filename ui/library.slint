@@ -13,6 +13,7 @@ import {
     Toggle,
 } from "components.slint";
 import { ClockView } from "clock.slint";
+import { GlassPill } from "glass_pill.slint";
 
 export struct WallpaperRow {
     path: string,
@@ -718,13 +719,16 @@ export component LibraryWindow inherits Window {
                                 y: root.island-offset * 1px;
                                 width: root.island-w;
                                 height: 40px;
-                                border-radius: 20px;
-                                background: #060B15C7;
-                                border-width: 1px;
-                                border-color: #FFFFFF24;
+
+                                GlassPill {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    corner: 20px;
+                                }
 
                                 if root.island-mode == 0 : HorizontalLayout {
                                     alignment: center;
+                                    cross-axis-alignment: center;
                                     spacing: 6px;
                                     Rectangle { width: 6px; height: 6px; border-radius: 3px; background: #FFFFFFBF; }
                                     Text {
@@ -737,11 +741,12 @@ export component LibraryWindow inherits Window {
                                 }
                                 if root.island-mode == 1 : HorizontalLayout {
                                     alignment: center;
+                                    cross-axis-alignment: center;
                                     spacing: 8px;
                                     Rectangle { width: 6px; height: 6px; border-radius: 3px; background: #FFFFFFCC; }
                                     Text {
                                         text: "Focus";
-                                        color: #FFFFFF99;
+                                        color: #FFFFFFB8;
                                         font-size: 10.5px;
                                         vertical-alignment: center;
                                     }
@@ -768,7 +773,7 @@ export component LibraryWindow inherits Window {
                                     }
                                     Text {
                                         text: root.notice-detail;
-                                        color: #FFFFFF80;
+                                        color: #FFFFFFAD;
                                         font-size: 9px;
                                         horizontal-alignment: left;
                                         overflow: elide;

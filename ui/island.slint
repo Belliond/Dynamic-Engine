@@ -1,5 +1,7 @@
 // Dynamic Island / file shelf. Layout geometry is mirrored in src/island.rs
 // (PAD, HEADER_H, ROW_H, MORE_H, FOOTER_H, COMPACT_W_*/H, EXPAND_W) for native hit-testing.
+import { GlassPill } from "glass_pill.slint";
+
 export component IslandWindow inherits Window {
     in-out property <length> win-width: 112px;
     in-out property <length> win-height: 40px;
@@ -24,11 +26,23 @@ export component IslandWindow inherits Window {
     Rectangle {
         width: parent.width;
         height: parent.height;
-        border-radius: root.expanded ? 16px : 20px;
-        background: root.drag-over ? #1e3a8af2 : #060B15c7;
-        border-width: 1px;
-        border-color: root.drag-over ? #60a5fa : #ffffff24;
         clip: true;
+
+        if !root.expanded : GlassPill {
+            width: parent.width;
+            height: parent.height;
+            corner: 20px;
+            active: root.drag-over;
+        }
+
+        if root.expanded : Rectangle {
+            width: parent.width;
+            height: parent.height;
+            border-radius: 16px;
+            background: root.drag-over ? #1e3a8af2 : #060B15c7;
+            border-width: 1px;
+            border-color: root.drag-over ? #60a5fa : #ffffff24;
+        }
 
         if !root.expanded : Rectangle {
             width: parent.width;
@@ -36,6 +50,7 @@ export component IslandWindow inherits Window {
 
             if root.mode == 0 : HorizontalLayout {
                 alignment: center;
+                cross-axis-alignment: center;
                 spacing: 6px;
                 Rectangle {
                     width: 6px;
@@ -54,6 +69,7 @@ export component IslandWindow inherits Window {
 
             if root.mode == 1 : HorizontalLayout {
                 alignment: center;
+                cross-axis-alignment: center;
                 spacing: 8px;
                 Rectangle {
                     width: 6px;
@@ -63,7 +79,7 @@ export component IslandWindow inherits Window {
                 }
                 Text {
                     text: "Focus";
-                    color: #ffffff99;
+                    color: #ffffffb8;
                     font-size: 10.5px;
                     vertical-alignment: center;
                 }
@@ -91,7 +107,7 @@ export component IslandWindow inherits Window {
                 }
                 Text {
                     text: root.notice-detail;
-                    color: #ffffff80;
+                    color: #ffffffad;
                     font-size: 9px;
                     horizontal-alignment: left;
                     overflow: elide;

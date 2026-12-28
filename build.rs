@@ -2,6 +2,7 @@ fn main() {
     println!("cargo:rerun-if-changed=ui/app.slint");
     println!("cargo:rerun-if-changed=ui/library.slint");
     println!("cargo:rerun-if-changed=ui/island.slint");
+    println!("cargo:rerun-if-changed=ui/glass_pill.slint");
     println!("cargo:rerun-if-changed=ui/clock.slint");
     println!("cargo:rerun-if-changed=ui/widgets.slint");
     println!("cargo:rerun-if-changed=ui/theme.slint");

@@ -1,0 +1,164 @@
+// Glass capsule for the Dynamic Island pill. Same artwork is used by the
+// native island window and the library stage preview.
+export component GlassPill inherits Rectangle {
+    in property <bool> active: false;
+    in property <length> corner: 20px;
+
+    border-radius: root.corner;
+    clip: true;
+    background: transparent;
+
+    // Base smoked-glass fill.
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: root.corner;
+        background: root.active
+            ? @linear-gradient(108deg, #7FB3FFD9 0%, #3B7AE6E6 30%, #102E66F2 62%, #0A214BEF 84%, #4C8BF0D9 100%)
+            : @linear-gradient(108deg, #566C90C8 0%, #334866D1 14%, #13233CDD 30%, #050D1CEB 48%, #040B17EE 68%, #0A1D38E8 84%, #1F4889D4 94%, #5589D6B8 100%);
+    }
+
+    // Soft light pooling in the left cap and upper-right glass.
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: 66px;
+        height: 40px;
+        background: @radial-gradient(ellipse 56px 24px at 6px 15px, #D9E8FF66 0%, #A9C4E82E 45%, #A9C4E800 100%);
+    }
+    // Blue bloom in the bottom-right cap.
+    Rectangle {
+        x: parent.width - 76px;
+        y: 2px;
+        width: 74px;
+        height: 38px;
+        background: @radial-gradient(ellipse 58px 30px at 62px 30px, #7FB4FF70 0%, #3A6BC236 42%, #3A6BC200 100%);
+    }
+
+    // Top gloss band.
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: 15px;
+        background: @linear-gradient(180deg, #FFFFFF2B 0%, #FFFFFF0A 55%, #FFFFFF00 100%);
+    }
+
+    // Lighter left lens, bounded by the diagonal refraction line.
+    Path {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 100;
+        viewbox-height: 40;
+        fit: fill;
+        commands: "M 6 34 C 20 25 38 12 58 0 L -5 0 L -5 40 L 6 40 Z";
+        fill: @linear-gradient(90deg, #A9C2E659 0%, #7E9BC233 45%, #6E8BB800 100%);
+        stroke: transparent;
+    }
+
+    // Thin inner arc of the left cap.
+    Path {
+        x: 0;
+        y: 0;
+        width: 36px;
+        height: 40px;
+        viewbox-width: 36;
+        viewbox-height: 40;
+        fit: fill;
+        commands: "M 24 0 C 16 4 11.5 10 11.5 17 C 11.5 23 14.5 28 20 32";
+        fill: transparent;
+        stroke: @linear-gradient(180deg, #FFFFFF66 0%, #CFE2FF40 100%);
+        stroke-width: 0.8px;
+        stroke-line-cap: round;
+    }
+
+    // Main diagonal swoosh (soft glow + crisp core).
+    Path {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 100;
+        viewbox-height: 40;
+        fit: fill;
+        commands: "M 6 34 C 20 25 38 12 58 0";
+        fill: transparent;
+        stroke: #7FB2FF26;
+        stroke-width: 2.6px;
+        stroke-line-cap: round;
+    }
+    Path {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 100;
+        viewbox-height: 40;
+        fit: fill;
+        commands: "M 6 34 C 20 25 38 12 58 0";
+        fill: transparent;
+        stroke: @linear-gradient(45deg, #FFFFFF1A 0%, #DCEAFF99 38%, #F4FAFFE6 82%, #FFFFFFCC 100%);
+        stroke-width: 1.1px;
+        stroke-line-cap: round;
+    }
+
+    // Lower lens boundary fading into the bottom rim.
+    Path {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 100;
+        viewbox-height: 40;
+        fit: fill;
+        commands: "M 12 30 C 26 30.5 44 33 64 36";
+        fill: transparent;
+        stroke: @linear-gradient(90deg, #FFFFFF1A 0%, #D6E6FF8C 52%, #FFFFFF26 100%);
+        stroke-width: 0.9px;
+        stroke-line-cap: round;
+    }
+
+    // Bright inner crescent in the right cap.
+    Path {
+        x: parent.width - 30px;
+        y: 0;
+        width: 30px;
+        height: 40px;
+        viewbox-width: 30;
+        viewbox-height: 40;
+        fit: fill;
+        commands: "M 6 9 C 14 9.5 20 12.5 23 17.5 C 25.5 21.5 25 26.5 21 29.5 C 17.5 32 12 32.5 6 32";
+        fill: transparent;
+        stroke: #8FBEFF45;
+        stroke-width: 3.2px;
+        stroke-line-cap: round;
+    }
+    Path {
+        x: parent.width - 30px;
+        y: 0;
+        width: 30px;
+        height: 40px;
+        viewbox-width: 30;
+        viewbox-height: 40;
+        fit: fill;
+        commands: "M 6 9 C 14 9.5 20 12.5 23 17.5 C 25.5 21.5 25 26.5 21 29.5 C 17.5 32 12 32.5 6 32";
+        fill: transparent;
+        stroke: @linear-gradient(160deg, #FFFFFF66 0%, #F2F8FFE6 55%, #CFE4FFCC 100%);
+        stroke-width: 1.1px;
+        stroke-line-cap: round;
+    }
+
+    // Rim: brightest on the top-left and bottom-right arcs.
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: root.corner;
+        background: transparent;
+        border-width: 1px;
+        border-color: root.active
+            ? #93C5FDF2
+            : @linear-gradient(135deg, #FFFFFFE0 0%, #D5E4F88C 16%, #8AA6C838 42%, #7E9BC438 62%, #C7DBF8A6 82%, #FFFFFFF2 100%);
+    }
+}
